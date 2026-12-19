@@ -1,0 +1,86 @@
+import importlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = ROOT / "plugins" / "gemini-desktop-bridge"
+
+
+class PackagingTests(unittest.TestCase):
+    def test_marketplace_and_manifests(self):
+        marketplace = json.loads((ROOT / ".agents" / "plugins" / "marketplace.json").read_text(encoding="utf-8"))
+        plugin = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
+        legacy = json.loads((PLUGIN / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(marketplace["plugins"][0]["source"]["path"], "./plugins/gemini-desktop-bridge")
+        self.assertEqual(plugin["name"], legacy["name"])
+        self.assertEqual(plugin["version"], legacy["version"])
+        for name in ("mcp.json", ".mcp.json"):
+            config = json.loads((PLUGIN / name).read_text(encoding="utf-8"))
+            entry = config["mcpServers"]["gemini-desktop-bridge"]
+            self.assertEqual(entry["cwd"], "${PLUGIN_ROOT}")
+            self.assertEqual(entry["command"], "cmd.exe")
+
+
+@unittest.skipUnless(sys.platform == "win32", "The bridge requires Windows.")
+class BridgeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(PLUGIN))
+        cls.bridge = importlib.import_module("server")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "state"
+        self.patch_state = patch.object(self.bridge, "STATE", self.state)
+        self.patch_state.start()
+        self.addCleanup(self.patch_state.stop)
+
+    def test_main_desktop_is_refused_before_launch(self):
+        with patch.object(self.bridge, "gemini_windows", return_value=[{"pid": 1234, "window": 5}]), \
+             patch.object(self.bridge, "IsolatedDesktop") as launch:
+            result = self.bridge.desktop("submit", prompt="sample", mode="chat")
+        self.assertEqual(result["status"], "error")
+        launch.assert_not_called()
+
+    def test_job_lifecycle_and_private_prompt(self):
+        with patch.object(self.bridge, "desktop", side_effect=[{"status": "running"}, {"status": "completed", "answer": "12"}]) as api:
+            submitted = self.bridge.start("chat", "sample prompt")
+            self.assertNotIn("prompt", submitted)
+            result = self.bridge.get_job(submitted["job_id"])
+        self.assertEqual(result["answer"], "12")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(api.call_args_list[0].args[0], "submit")
+        self.assertEqual(api.call_args_list[1].args[0], "poll")
+        self.assertNotIn("prompt", self.bridge.read_job(submitted["job_id"]))
+
+    def test_task_onboarding_is_explicit(self):
+        with patch.object(self.bridge, "desktop", side_effect=[{"status": "needs_confirmation"}, {"status": "running"}]) as api:
+            submitted = self.bridge.start("task", "sample task")
+            self.assertEqual(submitted["status"], "needs_confirmation")
+            self.assertEqual(api.call_count, 1)
+            result = self.bridge.confirm_task_onboarding(submitted["job_id"])
+        self.assertEqual(result["status"], "running")
+        self.assertEqual(api.call_args_list[1].args[0], "confirm_task_onboarding")
+
+    def test_login_is_not_triggered_by_prompt(self):
+        with patch.object(self.bridge, "desktop", return_value={"status": "error", "message": "Google sign-in required"}) as api:
+            result = self.bridge.start("chat", "sample prompt")
+        self.assertEqual(result["status"], "failed")
+        api.assert_called_once_with("submit", mode="chat", prompt="sample prompt")
+
+    def test_shutdown_does_not_close_main_desktop(self):
+        with patch.object(self.bridge, "gemini_windows", return_value=[{"pid": 1234, "window": 5}]), \
+             patch.object(self.bridge, "desktop") as api:
+            with self.assertRaises(self.bridge.DesktopError):
+                self.bridge.shutdown(force=True)
+        api.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

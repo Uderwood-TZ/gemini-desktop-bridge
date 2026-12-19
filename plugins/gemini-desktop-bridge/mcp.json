@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "gemini-desktop-bridge": {
+      "type": "stdio",
+      "command": "cmd.exe",
+      "args": ["/d", "/c", "gemini-desktop.cmd"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

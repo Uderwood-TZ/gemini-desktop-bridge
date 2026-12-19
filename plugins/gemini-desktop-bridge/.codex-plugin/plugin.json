@@ -1,0 +1,12 @@
+{
+  "name": "gemini-desktop-bridge",
+  "version": "1.2.0",
+  "description": "Use the signed-in Gemini for Windows app from Codex on a dedicated Windows desktop.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "requires_local_executor": true,
+  "interface": {
+    "displayName": "Gemini Desktop Bridge",
+    "shortDescription": "Local Gemini conversations and Tasks in desktop isolation."
+  }
+}

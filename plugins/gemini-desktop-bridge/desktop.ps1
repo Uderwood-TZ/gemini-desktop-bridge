@@ -1,0 +1,403 @@
+param([Parameter(Mandatory=$true)][string]$RequestFile, [Parameter(Mandatory=$true)][string]$ResultFile)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class GeminiNative {
+    private const string IsolatedName = "CodexGeminiIsolated";
+    private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder buffer, uint size, out uint needed);
+    [DllImport("user32.dll")] private static extern bool EnumDesktopWindows(IntPtr desktop, WindowCallback callback, IntPtr parameter);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    private static string DesktopName(IntPtr handle) {
+        var buffer = new StringBuilder(512); uint needed;
+        if (handle == IntPtr.Zero || !GetUserObjectInformation(handle, 2, buffer, (uint)(buffer.Capacity * 2), out needed))
+            throw new InvalidOperationException("Cannot verify the Windows desktop identity.");
+        return buffer.ToString();
+    }
+    public static string ActiveInputDesktop() {
+        var input = OpenInputDesktop(0, false, 1);
+        try { return DesktopName(input); }
+        finally { if (input != IntPtr.Zero) CloseDesktop(input); }
+    }
+    public static void AssertIsolated() {
+        if (DesktopName(GetThreadDesktop(GetCurrentThreadId())) != IsolatedName || ActiveInputDesktop() == IsolatedName)
+            throw new InvalidOperationException("Refusing to access Gemini from a non-isolated or visible desktop.");
+    }
+    public static IntPtr FindGeminiWindow() {
+        AssertIsolated();
+        IntPtr result = IntPtr.Zero;
+        EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), (window, unused) => {
+            uint pid; GetWindowThreadProcessId(window, out pid);
+            var title = new StringBuilder(256); GetWindowText(window, title, title.Capacity);
+            if (title.ToString() != "Gemini") return true;
+            try {
+                using (var process = Process.GetProcessById((int)pid)) {
+                    if (process.ProcessName == "Gemini") { result = window; return false; }
+                }
+            } catch (ArgumentException) { }
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+    public static void CloseGeminiWindow(IntPtr window) {
+        if (FindGeminiWindow() != window || window == IntPtr.Zero) throw new InvalidOperationException("The isolated Gemini window changed.");
+        if (!PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero)) throw new InvalidOperationException("Gemini did not accept its window close request.");
+    }
+}
+'@
+
+$scope = [System.Windows.Automation.TreeScope]::Descendants
+$types = [System.Windows.Automation.ControlType]
+$condition = [System.Windows.Automation.Condition]::TrueCondition
+$script:window = [IntPtr]::Zero
+$script:sendAttempted = $false
+$inputNames = @('为 Gemini 输入提示', 'Enter a prompt for Gemini', 'Enter prompt for Gemini', 'Ask Gemini')
+$blankValues = @('', '问问 Gemini', '描述任务', '接着提问', 'Ask Gemini', 'Describe your task', 'Describe task', 'Ask a follow-up', 'Follow up')
+$newNames = @('发起新对话', 'New chat', 'Gemini – 发起新对话', 'Gemini – New chat')
+
+function Get-Root {
+    [GeminiNative]::AssertIsolated()
+    if ([GeminiNative]::FindGeminiWindow() -ne $script:window) { throw 'The isolated Gemini window changed or closed.' }
+    return [System.Windows.Automation.AutomationElement]::FromHandle($script:window)
+}
+
+function Get-Nodes {
+    $root = Get-Root
+    return $root.FindAll($scope, $condition)
+}
+
+function Find-Named($nodes, [string[]]$names, $controlType = $null) {
+    foreach ($name in $names) {
+        foreach ($node in $nodes) {
+            try {
+                if ($node.Current.Name -eq $name -and (!$controlType -or $node.Current.ControlType -eq $controlType)) {
+                    return $node
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        }
+    }
+    return $null
+}
+
+function Find-Composer($nodes) {
+    $edit = Find-Named $nodes $inputNames $types::Edit
+    if ($edit) { return $edit }
+    foreach ($node in $nodes) {
+        if ($node.Current.ControlType -eq $types::Edit -and $node.Current.ClassName -match '\bql-editor\b') {
+            return $node
+        }
+    }
+    return $null
+}
+
+function Connect-Desktop {
+    [GeminiNative]::AssertIsolated()
+    for ($i = 0; $i -lt 28; $i++) {
+        $script:window = [GeminiNative]::FindGeminiWindow()
+        if ($script:window -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($script:window -eq [IntPtr]::Zero) { throw 'No Gemini window is present on the isolated desktop. The main desktop will not be accessed.' }
+    $nodes = @(Get-Nodes)
+    if ($nodes.Count -lt 25 -and !(Get-Login $nodes) -and !(Get-LoginPending $nodes)) {
+        for ($i = 0; $i -lt 12 -and $nodes.Count -lt 25; $i++) {
+            Start-Sleep -Milliseconds 500
+            $nodes = @(Get-Nodes)
+        }
+    }
+    if ($nodes.Count -lt 25 -and !(Get-Login $nodes) -and !(Get-LoginPending $nodes)) { throw 'Gemini chat accessibility tree is unavailable on the isolated desktop.' }
+    return $nodes
+}
+
+function Get-Value($edit) {
+    return [string]$edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+}
+
+function Normalize-Text([string]$value) {
+    return ($value -replace "`r`n", "`n" -replace "`r", "`n").Trim()
+}
+
+function Is-Blank($edit) {
+    return ($edit.Current.ClassName -match '\bql-blank\b' -or (Get-Value $edit).Trim() -in $blankValues)
+}
+
+function Invoke-Control($control) {
+    if (!$control -or !$control.Current.IsEnabled) { throw 'Gemini action control is unavailable.' }
+    [GeminiNative]::AssertIsolated()
+    $control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Get-Confirmation($nodes) {
+    $onboarding = Find-Named $nodes @('Spark onboarding', '将任务交给 Gemini', 'Delegate tasks to Gemini')
+    if ($onboarding) { return $onboarding }
+    return Find-Named $nodes @('允许一次', '始终允许', 'Allow once', 'Always allow', '批准此操作', 'Approve action') $types::Button
+}
+
+function Get-Login($nodes) {
+    return Find-Named $nodes @('登录', 'Sign in', 'Sign In') $types::Button
+}
+
+function Get-LoginPending($nodes) {
+    return Find-Named $nodes @('正在登录…', '正在登录...', '请在浏览器中完成登录以继续。', 'Signing in…', 'Signing in...', 'Complete sign-in in your browser to continue.') $types::Text
+}
+
+function Get-Busy($nodes) {
+    return Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', 'Gemini 正在输入', 'Gemini is typing', '停止任务', 'Stop task', '任务正在运行', 'Task is running')
+}
+
+function Query-Matches($nodes, [string]$prompt) {
+    $expected = $prompt -replace '\s+', ' '
+    foreach ($node in $nodes) {
+        if ($node.Current.ClassName -match '\bscreen-reader-user-query-label\b') {
+            $actual = ($node.Current.Name -replace '^(你说|You said)\s*[:：]?\s*', '') -replace '\s+', ' '
+            if ($actual.Trim() -ceq $expected.Trim()) { return $true }
+        }
+    }
+    return $false
+}
+
+function Conversation-Url([string]$value) {
+    if ($value -match '^https://gemini\.google\.com/app/[a-zA-Z0-9_-]+(?:[?#].*)?$') {
+        return ($value -replace '[?#].*$', '')
+    }
+    return ''
+}
+
+function Get-Conversation($nodes) {
+    foreach ($node in $nodes) {
+        if ($node.Current.ControlType -eq $types::Document) {
+            try {
+                $url = Conversation-Url (Get-Value $node)
+                if ($url) { return @{conversation=$url; title=$node.Current.Name} }
+            } catch {}
+        }
+    }
+    return @{}
+}
+
+function Find-ConversationLink($nodes, [string]$url) {
+    foreach ($node in $nodes) {
+        if ($node.Current.ControlType -eq $types::Hyperlink) {
+            try {
+                if ((Conversation-Url (Get-Value $node)) -eq $url) { return $node }
+            } catch {}
+        }
+    }
+    return $null
+}
+
+function Get-Response($nodes) {
+    $bodies = @($nodes | Where-Object { $_.Current.AutomationId -like 'model-response-message-content*' })
+    if (!$bodies.Count) { return '' }
+    $body = $bodies[-1]
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $parent = $body
+    while ($parent -and $parent.Current.ControlType -ne $types::Document) { $parent = $walker.GetParent($parent) }
+    if ($parent) {
+        try {
+            $textPattern = $parent.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+            $part = $textPattern.RangeFromChild($body).GetText(-1).Trim()
+            if ($part) { return $part }
+        } catch {}
+    }
+    $parts = foreach ($node in $body.FindAll($scope, $condition)) {
+        if ($node.Current.ControlType -in @($types::Text, $types::Hyperlink, $types::DataItem) -and $node.Current.Name) {
+            $node.Current.Name
+        }
+    }
+    return ($parts -join "`n").Trim()
+}
+
+function Get-JobView([string]$prompt, [string]$mode, [string]$conversation) {
+    $nodes = @(Get-Nodes)
+    if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Gemini is awaiting confirmation. Review the request in the Gemini desktop app.'} }
+    if (!(Query-Matches $nodes $prompt) -and $conversation) {
+        $edit = Find-Composer $nodes
+        if (!(Get-Busy $nodes) -and (!$edit -or (Is-Blank $edit))) {
+            $link = Find-ConversationLink $nodes $conversation
+            if ($link) {
+                Invoke-Control $link
+                for ($i = 0; $i -lt 16; $i++) {
+                    Start-Sleep -Milliseconds 250
+                    $nodes = @(Get-Nodes)
+                    if (Query-Matches $nodes $prompt) { break }
+                }
+            }
+        }
+    }
+    if (!(Query-Matches $nodes $prompt)) {
+        return @{status='session_changed'; message='The expected Gemini conversation is not currently selected. Open that conversation in Gemini and check this job again.'}
+    }
+    $identity = Get-Conversation $nodes
+    if (Get-Busy $nodes) { return (@{status='running'} + $identity) }
+    $response = Get-Response $nodes
+    if (!$response) { return (@{status='running'; message='Gemini has not exposed a final response yet.'} + $identity) }
+    $copy = Find-Named $nodes @('复制', 'Copy', 'Copy response', '复制回答') $types::Button
+    if (!$copy) { return (@{status='running'; message='Gemini has exposed text but its response completion control is not ready.'} + $identity) }
+    return (@{status='completed'; answer=$response} + $identity)
+}
+
+function Submit-Prompt([string]$prompt, [string]$mode) {
+    $nodes = @(Get-Nodes)
+    if (Get-Login $nodes) { throw 'The isolated Gemini installation requires Google account sign-in.' }
+    if (Get-LoginPending $nodes) { throw 'The isolated Gemini installation is waiting for its Google authorization callback.' }
+    if (Get-Confirmation $nodes) { throw 'Gemini is awaiting a task onboarding confirmation.' }
+    if (Get-Busy $nodes) { throw 'Gemini is currently generating a response. Check the active conversation first.' }
+    $existing = Find-Composer $nodes
+    for ($i = 0; $i -lt 8 -and $existing -and !(Is-Blank $existing); $i++) {
+        Start-Sleep -Milliseconds 250
+        $nodes = @(Get-Nodes)
+        $existing = Find-Composer $nodes
+    }
+    if ($existing -and !(Is-Blank $existing)) { throw 'Gemini has an unsent draft. Complete or clear it before submitting another prompt.' }
+    $newChat = Find-Named $nodes $newNames $types::Hyperlink
+    if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
+    Invoke-Control $newChat
+    $buttonNames = if ($mode -eq 'task') { @('任务', 'Tasks', 'Task') } else { @('对话', 'Chat') }
+    $toggleButton = $null
+    for ($i = 0; $i -lt 16 -and !$toggleButton; $i++) {
+        Start-Sleep -Milliseconds 250
+        $nodes = @(Get-Nodes)
+        $toggleButton = Find-Named $nodes $buttonNames $types::Button
+    }
+    if (!$toggleButton) { throw "Gemini $mode mode is unavailable on this account." }
+    $toggle = $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+    Start-Sleep -Milliseconds 600
+    $nodes = @(Get-Nodes)
+    $toggleButton = Find-Named $nodes $buttonNames $types::Button
+    if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+        throw 'Could not verify the selected Gemini mode.'
+    }
+    $edit = Find-Composer $nodes
+    if (!$edit -or !(Is-Blank $edit)) { throw 'The new Gemini input is missing or contains a draft.' }
+    $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($prompt)
+    $send = $null
+    for ($i = 0; $i -lt 16 -and !$send; $i++) {
+        Start-Sleep -Milliseconds 250
+        $nodes = @(Get-Nodes)
+        $edit = Find-Composer $nodes
+        if ($edit -and (Normalize-Text (Get-Value $edit)) -ceq (Normalize-Text $prompt)) {
+            $candidate = Find-Named $nodes @('发送', 'Send', 'Send message') $types::Button
+            if ($candidate -and $candidate.Current.IsEnabled) { $send = $candidate }
+        }
+    }
+    if (!$send) { throw 'The exact prompt could not be verified in Gemini. A draft may remain visible; no send was attempted.' }
+    $script:sendAttempted = $true
+    Invoke-Control $send
+    for ($i = 0; $i -lt 16; $i++) {
+        Start-Sleep -Milliseconds 250
+        $nodes = @(Get-Nodes)
+        if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Complete the Gemini task onboarding dialog to proceed.'} }
+        if (Query-Matches $nodes $prompt) { return (@{status='running'} + (Get-Conversation $nodes)) }
+    }
+    return @{status='submission_unknown'; message='Gemini was instructed to send, but the new query was not yet visible. Check this job before retrying.'}
+}
+
+function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
+    $view = Get-JobView $prompt $mode $conversation
+    if ($view.status -ne 'running') { return $view }
+    $nodes = @(Get-Nodes)
+    if (!(Query-Matches $nodes $prompt)) { return @{status='session_changed'; message='The expected conversation is not selected.'} }
+    $stop = Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', '停止任务', 'Stop task') $types::Button
+    if (!$stop) { return (@{status='running'; message='The job has no available Gemini stop control.'} + (Get-Conversation $nodes)) }
+    if (!$stop.Current.IsEnabled) { return (@{status='cancellation_pending'; message='Gemini stop is disabled while the request is being handled.'} + (Get-Conversation $nodes)) }
+    Invoke-Control $stop
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 250
+        $nodes = @(Get-Nodes)
+        if ((Query-Matches $nodes $prompt) -and !(Get-Busy $nodes)) {
+            return (@{status='cancelled'; message='The Gemini stop control was invoked and generation is no longer active.'} + (Get-Conversation $nodes))
+        }
+    }
+    return @{status='cancellation_pending'; message='The stop control was invoked. Gemini has not confirmed that it stopped yet.'}
+}
+
+function Detach-JobView([string]$prompt) {
+    $nodes = @(Get-Nodes)
+    if (Query-Matches $nodes $prompt) {
+        $edit = Find-Composer $nodes
+        if ($edit -and !(Is-Blank $edit)) { throw 'A draft is present. Clear or finish it before detaching this job.' }
+        $newChat = Find-Named $nodes $newNames $types::Hyperlink
+        Invoke-Control $newChat
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 250
+            $nodes = @(Get-Nodes)
+            if (!(Query-Matches $nodes $prompt)) {
+                return @{status='detached'; message='Local tracking was released. Gemini may still retain or execute the original request.'}
+            }
+        }
+        throw 'Could not leave the selected Gemini conversation; local tracking was retained.'
+    }
+    return @{status='detached'; message='Local tracking was released. Gemini may still retain or execute the original request.'}
+}
+
+function Confirm-TaskOnboarding {
+    $root=Get-Root
+    $dialog=$root.FindFirst($scope,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Spark onboarding'))
+    if(!$dialog){throw 'The exact Gemini Task onboarding dialog is not present.'}
+    $names=@($dialog.FindAll($scope,$condition)|ForEach-Object{$_.Current.Name})
+    $chinese=('将任务交给 Gemini' -in $names -and '监督敏感任务' -in $names -and ($names -match 'Gemini 可能会与第三方共享信息'))
+    $english=('Delegate tasks to Gemini' -in $names -and ($names -match 'Supervise sensitive tasks|Oversee sensitive tasks') -and ($names -match 'share information with third parties'))
+    if(!$chinese -and !$english){throw 'The displayed terms do not match the known Gemini Task onboarding disclosure.'}
+    $button=Find-Named @($dialog.FindAll($scope,$condition)) @('继续','Continue') $types::Button
+    Invoke-Control $button
+    return @{status='running';message='Gemini Task first-use onboarding accepted; polling can continue.'}
+}
+
+function Shutdown-Isolated {
+    $nodes=@(Get-Nodes)
+    $edit=Find-Composer $nodes
+    if ((Get-Busy $nodes) -or (Get-Confirmation $nodes) -or ($edit -and !(Is-Blank $edit))) {
+        throw 'Gemini is busy, waiting for confirmation, or contains an unsent draft.'
+    }
+    [GeminiNative]::CloseGeminiWindow($script:window)
+    return @{status='shutdown_requested'}
+}
+
+try {
+    [GeminiNative]::AssertIsolated()
+    $request = Get-Content -LiteralPath $RequestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([GeminiNative]::FindGeminiWindow() -eq [IntPtr]::Zero -and !(Get-Process -Name Gemini -ErrorAction SilentlyContinue)) {
+        [IO.File]::WriteAllText($ResultFile, (@{status='needs_start';isolated=$true} | ConvertTo-Json -Compress))
+        exit 0
+    }
+    $nodes = @(Connect-Desktop)
+    switch ($request.action) {
+        'status' {
+            $availability = if (Get-Login $nodes) { 'needs_login' } elseif (Get-LoginPending $nodes) { 'authorization_pending' } elseif (Get-Confirmation $nodes) { 'needs_confirmation' } elseif (Find-Composer $nodes) { 'ready' } else { 'not_ready' }
+            $result = @{status=$availability; application='Gemini Desktop'; busy=[bool](Get-Busy $nodes); confirmation=[bool](Get-Confirmation $nodes); accessible=$true; isolated=$true; desktop='CodexGeminiIsolated'; inputDesktop=[GeminiNative]::ActiveInputDesktop()}
+        }
+        'authorize' {
+            $login=Get-Login $nodes
+            if (!$login) {
+                if (Get-LoginPending $nodes) { $result=@{status='authorization_pending';message='The official Google browser authorization is still waiting for its callback.';isolated=$true} }
+                else { $result=@{status='not_needed';message='The Gemini sign-in button is not present. Check status.';isolated=$true} }
+            } else {
+                Invoke-Control $login
+                $result=@{status='authorization_started';message='Gemini has started its official Google sign-in. Complete any account or consent prompt in Chrome, then check status.';isolated=$true}
+            }
+        }
+        'submit' { $result = Submit-Prompt $request.prompt $request.mode }
+        'poll' { $result = Get-JobView $request.prompt $request.mode $request.conversation }
+        'stop' { $result = Stop-JobView $request.prompt $request.mode $request.conversation }
+        'detach' { $result = Detach-JobView $request.prompt }
+        'confirm_task_onboarding' { $result = Confirm-TaskOnboarding }
+        'shutdown' { $result = Shutdown-Isolated }
+        default { throw 'Unknown desktop action.' }
+    }
+    [IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Compress -Depth 8))
+} catch {
+    $status = if ($script:sendAttempted) { 'submission_unknown' } else { 'error' }
+    [IO.File]::WriteAllText($ResultFile, (@{status=$status;message=$_.Exception.Message} | ConvertTo-Json -Compress -Depth 4))
+}

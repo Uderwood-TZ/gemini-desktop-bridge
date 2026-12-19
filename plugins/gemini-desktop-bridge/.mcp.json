@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "gemini-desktop-bridge": {
+      "command": "cmd.exe",
+      "args": ["/d", "/c", "gemini-desktop.cmd"],
+      "cwd": "${PLUGIN_ROOT}",
+      "startup_timeout_sec": 15,
+      "tool_timeout_sec": 300
+    }
+  }
+}

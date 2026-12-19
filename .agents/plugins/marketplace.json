@@ -1,0 +1,20 @@
+{
+  "name": "gemini-desktop-bridge",
+  "interface": {
+    "displayName": "Gemini Desktop Bridge"
+  },
+  "plugins": [
+    {
+      "name": "gemini-desktop-bridge",
+      "source": {
+        "source": "local",
+        "path": "./plugins/gemini-desktop-bridge"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
