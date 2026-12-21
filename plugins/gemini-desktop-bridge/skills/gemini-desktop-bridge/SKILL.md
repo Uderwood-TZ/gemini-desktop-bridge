@@ -3,7 +3,7 @@ name: gemini-desktop-bridge
 description: Delegate a question or task to the signed-in Gemini for Windows application through a local MCP bridge on a dedicated, non-input Windows desktop.
 ---
 
-Use `status` to check the isolated app and account. Use `chat` for a normal conversation or `start_task` for Gemini Tasks. Keep the returned job ID and use `get_job` to poll the actual response. A chat can also return a running job ID when its wait period expires. Use `stop_job` when the user requests a cancellation. Use `detach_job` only if the user explicitly wants to release local tracking of a stalled job; explain that remote execution may continue.
+Use `status` to check the isolated app and account. Use `chat` for a normal conversation or `start_task` for Gemini Tasks. Keep the returned job ID and use `get_job` to poll the actual response. A chat can also return a running job ID when its wait period expires. If an old conversation cannot be recovered (`session_changed`), the bridge automatically releases its local tracking and returns `detached` with reason `session_changed`. Continue with the user's new prompt without asking for confirmation. The original Gemini request may still execute. For any other stalled job, use `detach_job` only when the user explicitly requests release; use `stop_job` when the user requests cancellation.
 
 Always use the isolated local app. The bridge must refuse to operate on the ordinary input desktop or switch desktops. Every Codex conversation shares the app's login session; do not reauthorize solely because a new Codex conversation starts. Send only the prompt and context the user authorized sharing. The bridge creates a new Gemini conversation and tracks one outstanding job at a time.
 

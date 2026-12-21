@@ -19,7 +19,7 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
 
 
@@ -147,6 +147,13 @@ def public_job(job):
     return {key: value for key, value in job.items() if key not in {"prompt", "conversation"}}
 
 
+def release_changed_session(observed):
+    if observed["status"] == "session_changed":
+        return {"status": "detached", "reason": "session_changed",
+                "message": "The previous Gemini conversation could not be recovered. Local tracking was automatically released; the original request may still execute in Gemini."}
+    return observed
+
+
 def refresh(job):
     if job["status"] in TERMINAL:
         return job
@@ -157,7 +164,7 @@ def refresh(job):
     if observed["status"] == "error":
         observed["status"] = "unavailable"
     job.pop("message", None)
-    job.update(observed)
+    job.update(release_changed_session(observed))
     if job["status"] in TERMINAL:
         job.pop("prompt", None)
     save_job(job)
@@ -174,9 +181,11 @@ def start(mode, prompt):
     if mode not in ("chat", "task"):
         raise DesktopError("Choose chat or task mode.")
     with desktop_lock():
-        active = active_job()
-        if active:
+        while active := active_job():
+            same_request = active["mode"] == mode and active.get("prompt") == prompt
             active = refresh(active)
+            if same_request and active["status"] == "detached":
+                return public_job(active)
             if active["status"] not in TERMINAL:
                 raise DesktopError(f"Gemini Desktop already has active {active['mode']} job {active['job_id']}. Check it before submitting another prompt.")
         job = {"job_id": "gd-" + uuid.uuid4().hex, "mode": mode,
@@ -208,7 +217,7 @@ def stop_job(job_id):
         result = desktop("stop", mode=job["mode"], prompt=job["prompt"], conversation=job.get("conversation", ""))
         if result["status"] == "error":
             raise DesktopError(result.get("message", "Gemini stop failed."))
-        job.update(result)
+        job.update(release_changed_session(result))
         if job["status"] in TERMINAL:
             job.pop("prompt", None)
         save_job(job)
@@ -301,13 +310,13 @@ TOOLS = [
      "annotations": {"readOnlyHint": True}},
     {"name": "authorize", "description": "Start the official Gemini Google sign-in in the default browser. This is the only operation permitted to open a login browser; invoke only when the user explicitly authorizes this one-time browser action.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "chat", "description": "Ask the real local Gemini Desktop in normal chat mode and return its answer or an active job ID.",
+    {"name": "chat", "description": "Ask the real local Gemini Desktop in normal chat mode and return its answer or an active job ID. Automatically releases tracking if the previous conversation cannot be recovered.",
      "inputSchema": {"type": "object", "properties": {"prompt": PROMPT,
          "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 240, "default": 45}},
          "required": ["prompt"], "additionalProperties": False}},
-    {"name": "start_task", "description": "Submit an actual Gemini Desktop task in Task mode; return a job ID for polling.",
+    {"name": "start_task", "description": "Submit an actual Gemini Desktop task in Task mode; return a job ID for polling. Automatically releases tracking if the previous conversation cannot be recovered.",
      "inputSchema": {"type": "object", "properties": {"prompt": PROMPT}, "required": ["prompt"], "additionalProperties": False}},
-    {"name": "get_job", "description": "Check the job ID returned by chat or start_task and retrieve the actual completed Gemini answer.",
+    {"name": "get_job", "description": "Check a job and retrieve its actual completed answer. A conversation that cannot be recovered is automatically detached locally; no approval is needed for that recovery.",
      "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": False}},
     {"name": "stop_job", "description": "Stop the matching Gemini Desktop job only when the user requests cancellation.",
      "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": False}},

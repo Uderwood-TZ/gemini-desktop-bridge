@@ -68,6 +68,47 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result["status"], "running")
         self.assertEqual(api.call_args_list[1].args[0], "confirm_task_onboarding")
 
+    def test_session_changed_poll_automatically_releases_tracking(self):
+        with patch.object(self.bridge, "desktop", side_effect=[{"status": "running"}, {"status": "session_changed"}]) as api:
+            old = self.bridge.start("task", "old task")
+            result = self.bridge.get_job(old["job_id"])
+        self.assertEqual(result["status"], "detached")
+        self.assertEqual(result["reason"], "session_changed")
+        self.assertIsNone(self.bridge.active_job())
+        self.assertNotIn("prompt", self.bridge.read_job(old["job_id"]))
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll"])
+
+    def test_new_prompt_recovers_a_legacy_session_changed_job(self):
+        old_id = "gd-" + "a" * 32
+        self.state.mkdir()
+        self.bridge.save_job({"job_id": old_id, "mode": "task", "status": "session_changed", "prompt": "old task"})
+        with patch.object(self.bridge, "desktop", side_effect=[{"status": "session_changed"}, {"status": "running"}]) as api:
+            new = self.bridge.start("chat", "new question")
+        self.assertNotEqual(new["job_id"], old_id)
+        self.assertEqual(new["status"], "running")
+        self.assertEqual(self.bridge.read_job(old_id)["status"], "detached")
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["poll", "submit"])
+
+    def test_matching_prompt_is_not_resubmitted_during_recovery(self):
+        with patch.object(self.bridge, "desktop", side_effect=[{"status": "submission_unknown"}, {"status": "session_changed"}]) as api:
+            old = self.bridge.start("chat", "same prompt")
+            result = self.bridge.start("chat", "same prompt")
+        self.assertEqual(result["job_id"], old["job_id"])
+        self.assertEqual(result["status"], "detached")
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll"])
+
+    def test_active_job_or_confirmation_still_blocks_new_prompt(self):
+        for observed in ("running", "needs_confirmation", "unavailable"):
+            with self.subTest(status=observed):
+                with patch.object(self.bridge, "desktop", side_effect=[{"status": "running"}, {"status": observed}]) as api:
+                    old = self.bridge.start("task", "old task")
+                    with self.assertRaises(self.bridge.DesktopError):
+                        self.bridge.start("chat", "new question")
+                self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll"])
+                job = self.bridge.read_job(old["job_id"])
+                job["status"] = "detached"
+                self.bridge.save_job(job)
+
     def test_login_is_not_triggered_by_prompt(self):
         with patch.object(self.bridge, "desktop", return_value={"status": "error", "message": "Google sign-in required"}) as api:
             result = self.bridge.start("chat", "sample prompt")
