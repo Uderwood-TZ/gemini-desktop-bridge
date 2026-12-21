@@ -236,7 +236,8 @@ function Get-JobView([string]$prompt, [string]$mode, [string]$conversation) {
         }
     }
     if (!(Query-Matches $nodes $prompt)) {
-        return @{status='session_changed'; message='The expected Gemini conversation is not currently selected. Open that conversation in Gemini and check this job again.'}
+        # Return a terminal local status so already-running MCP servers also recover.
+        return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation could not be recovered. Local tracking was automatically released; the original request may still execute in Gemini.'}
     }
     $identity = Get-Conversation $nodes
     if (Get-Busy $nodes) { return (@{status='running'} + $identity) }
@@ -308,7 +309,7 @@ function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
     $view = Get-JobView $prompt $mode $conversation
     if ($view.status -ne 'running') { return $view }
     $nodes = @(Get-Nodes)
-    if (!(Query-Matches $nodes $prompt)) { return @{status='session_changed'; message='The expected conversation is not selected.'} }
+    if (!(Query-Matches $nodes $prompt)) { return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation is no longer selected. Local tracking was automatically released; the original request may still execute in Gemini.'} }
     $stop = Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', '停止任务', 'Stop task') $types::Button
     if (!$stop) { return (@{status='running'; message='The job has no available Gemini stop control.'} + (Get-Conversation $nodes)) }
     if (!$stop.Current.IsEnabled) { return (@{status='cancellation_pending'; message='Gemini stop is disabled while the request is being handled.'} + (Get-Conversation $nodes)) }

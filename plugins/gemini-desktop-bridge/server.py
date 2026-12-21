@@ -19,7 +19,7 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
 
 

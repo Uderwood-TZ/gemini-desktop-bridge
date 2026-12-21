@@ -97,6 +97,15 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result["status"], "detached")
         self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll"])
 
+    def test_worker_terminal_recovery_is_preserved(self):
+        with patch.object(self.bridge, "desktop", side_effect=[{"status": "running"},
+                {"status": "detached", "reason": "session_changed"}, {"status": "running"}]) as api:
+            old = self.bridge.start("task", "old task")
+            new = self.bridge.start("chat", "new question")
+        self.assertEqual(self.bridge.read_job(old["job_id"])["reason"], "session_changed")
+        self.assertEqual(new["status"], "running")
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll", "submit"])
+
     def test_active_job_or_confirmation_still_blocks_new_prompt(self):
         for observed in ("running", "needs_confirmation", "unavailable"):
             with self.subTest(status=observed):

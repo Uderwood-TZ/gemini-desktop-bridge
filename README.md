@@ -7,12 +7,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-5B80E6?style=flat-square)](LICENSE)
 ![Windows](https://img.shields.io/badge/Windows-Desktop%20Isolation-0078D4?style=flat-square)
 ![MCP](https://img.shields.io/badge/MCP-Local%20stdio-7545E8?style=flat-square)
-![Release](https://img.shields.io/badge/release-v1.2.1-3AC78E?style=flat-square)
+![Release](https://img.shields.io/badge/release-v1.2.2-3AC78E?style=flat-square)
 [![GitHub stars](https://img.shields.io/github/stars/Uderwood-TZ/gemini-desktop-bridge?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/stargazers)
 
 **Delegate conversations and Gemini Tasks from Codex to the official Gemini Windows application, running on a dedicated, invisible Win32 desktop.**
 
-[Quick Start](#quick-start) · [Features](#what-it-can-do) · [Usage](#use-it-in-codex) · [Tools](#mcp-tools) · [Validation](#validation) · [Download ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.2.1.zip) · [中文](#中文简介)
+[Quick Start](#quick-start) · [Features](#what-it-can-do) · [Usage](#use-it-in-codex) · [Tools](#mcp-tools) · [Validation](#validation) · [Download ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.2.2.zip) · [中文](#中文简介)
 
 </div>
 
@@ -133,7 +133,7 @@ The `chat` command waits for a response for up to 45 seconds by default. A longe
 
 For an explicit account sign-in, use `authorize`. For the exact first-use Task disclosure, use `confirm-task-onboarding <job-id>` only after reviewing and accepting Google's terms. `detach <job-id>` releases local tracking if a remote request cannot be stopped; detached requests may continue in Gemini.
 
-Since v1.2.1, when polling cannot recover the previous Gemini conversation, the job is automatically marked `detached` with reason `session_changed`. A new prompt can proceed without an extra approval. This releases local tracking only, so the original remote request may still run. A matching prompt attempted during recovery returns the detached job rather than silently submitting it twice. Active jobs and actual permission requests retain their existing safeguards.
+Since v1.2.1, when polling cannot recover the previous Gemini conversation, the job is automatically marked `detached` with reason `session_changed`. A new prompt can proceed without an extra approval. This releases local tracking only, so the original remote request may still run. A matching prompt attempted during recovery returns the detached job rather than silently submitting it twice. Active jobs and actual permission requests retain their existing safeguards. Version 1.2.2 implements the same recovery status in the background worker, so already-running MCP server processes also receive the terminal result on their next call.
 
 Set `GEMINI_DESKTOP_PYTHON` to an alternate Python executable if required. `GEMINI_DESKTOP_BRIDGE_STATE_DIR` can override the default local state directory.
 
