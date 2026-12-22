@@ -16,6 +16,8 @@ If the initial Task disclosure appears, summarize its use of connected applicati
 Never delegate activities intended to manipulate the user's visible desktop. If a submission is uncertain, inspect its existing job before retrying. Distinguish directly retrieved Gemini results from the assistant's own work.
 
 <!-- Retrieval -->
+If the client stops waiting, keep the original job ID. A cancelled MCP call does not cancel queued or submitted work. After an inconsistent worker response, use `get_job` on that same ID. Never treat an empty or unverified reply as a completed answer.
+
 If another window is busy, submit your own request once. In chat and Task mode, retain the returned job ID. Poll that ID with `get_job` every 3–5 seconds for `queued`, `submitting`, `running`, `submission_unknown` or a transient `unavailable`. Polling a queued ID advances work in order. If another window needs confirmation, leave its decision to that window. Do not cancel, detach or report another job as your result. A queued job expires unsent after 10 minutes. Report `queue_expired` and stop polling. Never resubmit just because a poll timed out.
 
 The worker checks the complete latest prompt and can reopen a saved conversation from Gemini's recent history. A `detached` record means local tracking ended and remote execution may continue. A chat can return `no_conversation` after repeated checks find no address or response body for two minutes. Do not automatically resend that prompt. Proceed directly with a distinct new request.

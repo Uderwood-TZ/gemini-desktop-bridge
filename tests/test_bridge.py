@@ -99,7 +99,7 @@ class BridgeTests(unittest.TestCase):
     def test_identical_retry_returns_pending_or_just_completed_job(self):
         with patch.object(self.bridge, "desktop", side_effect=[
             {"status": "submission_unknown"}, {"status": "running", "conversation": "thread"},
-            {"status": "completed", "answer": "ok"},
+            {"status": "completed", "answer": "ok", "conversation": "thread"},
         ]) as api:
             original = self.bridge.start("task", "same text")
             pending = self.bridge.start("task", "same text")

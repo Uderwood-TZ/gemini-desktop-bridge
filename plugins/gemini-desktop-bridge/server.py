@@ -21,7 +21,7 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
 JOB_STATES = TERMINAL | {"queued", "submitting", "running", "submission_unknown", "needs_confirmation",
                          "unavailable", "session_changed", "cancellation_pending", "needs_start"}
@@ -100,10 +100,16 @@ def desktop(action, **arguments):
             if action == "shutdown":
                 return {"status": "stopped"}
             app = gemini_executable()
+            # The user's Gemini may have started while the probe was running.
+            if gemini_windows("Default") or input_desktop_name() == DESKTOP_NAME:
+                return {"status": "error", "message": "Desktop isolation changed during startup. No isolated launch attempted."}
             process = desk.launch([app, "--force-renderer-accessibility"], app.parent)
             process.close()
             time.sleep(1)
             reply = worker(desk, action, arguments)
+            if reply["status"] == "needs_start":
+                reply = {"status": "not_ready" if action == "status" else "error",
+                         "message": "Gemini did not start on the isolated desktop. No action was sent."}
         if gemini_windows("Default") or input_desktop_name() == DESKTOP_NAME:
             raise DesktopError("Gemini exited the isolation guarantee. No main-desktop control was attempted.")
         return reply
@@ -262,7 +268,10 @@ def waiting_jobs():
 
 
 def public_job(job):
-    return {key: job[key] for key in ("job_id", "status", "mode", "reason", "answer", "message") if key in job}
+    fields = ("job_id", "status", "mode", "reason", "message")
+    if job["status"] == "completed":
+        fields += ("answer",)
+    return {key: job[key] for key in fields if key in job}
 
 
 def snapshot(job_id):
@@ -307,11 +316,47 @@ def check_chat_progress(job, observed):
     return observed
 
 
+POLL_STATES = {"running", "completed", "needs_confirmation", "unavailable", "session_changed", "detached", "error"}
+ACTION_STATES = {
+    "submit": {"running", "completed", "needs_confirmation", "submission_unknown", "error"},
+    "poll": POLL_STATES,
+    "stop": POLL_STATES | {"cancelled", "cancellation_pending"},
+    "confirm_task_onboarding": {"running", "error"},
+}
+
+
+def job_action(job, action, **arguments):
+    """Worker IPC may report progress, never replace a job's local identity or input."""
+    reply = desktop(action, **arguments)
+    status = reply.get("status") if isinstance(reply, dict) else None
+    if not isinstance(status, str) or status not in ACTION_STATES[action]:
+        raise DesktopError(f"Unexpected worker response during {action}. Keep the original job ID.")
+    result = {"status": status}
+    for key in ("message", "reason"):
+        if isinstance(reply.get(key), str):
+            result[key] = reply[key]
+    address = reply.get("conversation", "")
+    if not isinstance(address, str) or (address and job.get("conversation") and address != job["conversation"]):
+        raise DesktopError("Worker reported a different conversation. Tracking retained.")
+    if status in ("completed", "cancelled") and job.get("conversation") and not address:
+        raise DesktopError("The last worker result omitted the saved conversation. Tracking retained.")
+    if address:
+        result["conversation"] = address
+    if status == "completed":
+        answer = reply.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            raise DesktopError("Worker reported completion without an answer. Tracking retained.")
+        result["answer"] = answer
+    if status == "running" and reply.get("awaiting_conversation") is True:
+        result["awaiting_conversation"] = True
+    return result
+
+
 def refresh(job):
     if job["status"] in TERMINAL:
         return job
     try:
-        observed = desktop("poll", prompt=job["prompt"], mode=job["mode"], conversation=job.get("conversation", ""))
+        observed = job_action(job, "poll", prompt=job["prompt"], mode=job["mode"], conversation=job.get("conversation", ""))
     except (RuntimeError, subprocess.SubprocessError, OSError) as error:
         observed = {"status": "unavailable", "message": str(error)}
     if observed["status"] == "error":
@@ -371,7 +416,7 @@ def advance(job_id):
         job["status"] = "submitting"
         save_job(job)
     try:
-        result = desktop("submit", mode=job["mode"], prompt=job["prompt"])
+        result = job_action(job, "submit", mode=job["mode"], prompt=job["prompt"])
     except (RuntimeError, subprocess.SubprocessError, OSError) as error:
         result = {"status": "submission_unknown", "message": str(error)}
     if result["status"] == "error":
@@ -415,7 +460,7 @@ def stop_job(job_id):
         job = read_job(job_id)
         if job["status"] in TERMINAL:
             return public_job(job)
-        result = desktop("stop", mode=job["mode"], prompt=job["prompt"], conversation=job.get("conversation", ""))
+        result = job_action(job, "stop", mode=job["mode"], prompt=job["prompt"], conversation=job.get("conversation", ""))
         if result["status"] == "error":
             raise DesktopError(result.get("message", "Gemini stop failed."))
         job.update(release_changed_session(result))
@@ -445,7 +490,7 @@ def confirm_task_onboarding(job_id):
         job = read_job(job_id)
         if job["mode"] != "task" or job["status"] != "needs_confirmation":
             raise DesktopError("This job is not waiting for task onboarding confirmation.")
-        result = desktop("confirm_task_onboarding", prompt=job["prompt"])
+        result = job_action(job, "confirm_task_onboarding", prompt=job["prompt"])
         if result["status"] != "running":
             raise DesktopError(result.get("message", "The exact task onboarding dialog was not confirmed."))
         job.pop("message", None)
@@ -501,7 +546,7 @@ def shutdown(force=False):
         return {"status": "shutdown_pending", "message": "Gemini remained running after its close request. Use shutdown --force only if you want to terminate the idle isolated instance."}
 
 
-def chat(prompt, timeout_seconds=45):
+def chat(prompt, timeout_seconds=45, *, interrupt=None):
     if type(timeout_seconds) is not int or not 0 <= timeout_seconds <= 240:
         raise DesktopError("timeout_seconds must be between 0 and 240.")
     deadline = time.monotonic() + timeout_seconds
@@ -512,7 +557,11 @@ def chat(prompt, timeout_seconds=45):
         return job
     try:
         while job["status"] in ("running", "submission_unknown", "unavailable") and time.monotonic() < deadline:
-            time.sleep(min(3, max(0, deadline - time.monotonic())))
+            delay = min(3, max(0, deadline - time.monotonic()))
+            if interrupt is None:
+                time.sleep(delay)
+            elif interrupt.wait(delay):
+                break
             if time.monotonic() >= deadline:
                 break
             job = get_job(job["job_id"])
@@ -545,13 +594,13 @@ TOOLS = [
 ]
 
 
-def call_tool(name, arguments):
+def call_tool(name, arguments, interrupt=None):
     if name == "status":
         return status()
     if name == "authorize":
         return authorize()
     if name == "chat":
-        return chat(arguments["prompt"], arguments.get("timeout_seconds", 45))
+        return chat(arguments["prompt"], arguments.get("timeout_seconds", 45), interrupt=interrupt)
     if name == "start_task":
         return start("task", arguments["prompt"])
     if name == "get_job":
@@ -565,7 +614,7 @@ def call_tool(name, arguments):
     raise DesktopError(f"Unknown tool: {name}")
 
 
-def respond(request):
+def respond(request, interrupt=None):
     if "id" not in request:
         return None
     response = {"jsonrpc": "2.0", "id": request["id"]}
@@ -581,7 +630,7 @@ def respond(request):
         response["result"] = {"tools": TOOLS}
     elif method == "tools/call":
         try:
-            result = call_tool(params["name"], params.get("arguments", {}))
+            result = call_tool(params["name"], params.get("arguments", {}), interrupt)
         except (RuntimeError, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as error:
             result = {"status": "error", "message": str(error)}
         response["result"] = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
@@ -596,29 +645,64 @@ def serve():
     sys.stdout.reconfigure(encoding="utf-8", errors="strict")
     output = threading.Lock()
 
-    def dispatch(request):
+    pending = {}
+    pending_lock = threading.Lock()
+
+    def dispatch(request, interrupt=None):
+        key = request["id"]
+        if interrupt is not None:
+            with pending_lock:
+                if pending.get(key) is not interrupt:
+                    return
         try:
-            reply = respond(request)
+            reply = respond(request, interrupt)
         except Exception:
             reply = {"jsonrpc": "2.0", "id": request.get("id"),
                      "error": {"code": -32603, "message": "Gemini bridge request failed."}}
+        if interrupt is not None:
+            with pending_lock:
+                if pending.get(key) is not interrupt:
+                    return
+                del pending[key]
         if reply is not None:
             with output:
                 print(json.dumps(reply, ensure_ascii=True), flush=True)
 
     # A long chat wait must not block pings, status or polling from another window.
     with ThreadPoolExecutor(max_workers=6) as pool:
-        for line in sys.stdin:
-            try:
-                request = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(request, dict) or "id" not in request:
-                continue
-            if request.get("method") == "tools/call":
-                pool.submit(dispatch, request)
-            else:
-                dispatch(request)
+        try:
+            for line in sys.stdin:
+                try:
+                    request = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(request, dict):
+                    continue
+                if request.get("method") == "notifications/cancelled":
+                    params = request.get("params")
+                    key = params.get("requestId") if isinstance(params, dict) else None
+                    if type(key) in (str, int):
+                        with pending_lock:
+                            event = pending.pop(key, None)
+                            if event is not None:
+                                event.set()
+                    continue
+                key = request.get("id")
+                if type(key) not in (str, int):
+                    continue
+                if request.get("method") == "tools/call":
+                    with pending_lock:
+                        if key in pending:
+                            continue
+                        interrupt = pending[key] = threading.Event()
+                    pool.submit(dispatch, request, interrupt)
+                else:
+                    dispatch(request)
+        finally:
+            # Stop local polling before joining workers. Remote jobs stay retrievable.
+            with pending_lock:
+                for event in pending.values():
+                    event.set()
 
 
 def main():

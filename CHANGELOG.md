@@ -8,6 +8,7 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 
 | 版本 | 当时的问题或需求 | 这一版做了什么 |
 | --- | --- | --- |
+| [v1.4.2](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.2) | 后台异常回包可能导致重复发送或空答案，断开客户端后仍在轮询。 | 核验状态、答案和会话，保留原任务号，停止已断开客户端的等待。 |
 | [v1.4.1](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.1) | 历史记录过多时新请求拿不到锁，重复等待会占满工作线程，正文里的状态词还可能让轮询停不下来。 | 跳过未变化的已完成记录，重复等待直接返回任务号，区分消息正文和界面提示。 |
 | [v1.4.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.0) | 多个 Codex 窗口抢用一个 Gemini 窗口，后来的请求长时间等待或直接失败。 | 引入跨窗口队列和独立任务号，空白对话超过阈值后自动释放跟踪。 |
 | [v1.3.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.3.0) | 长问题被截断后误报会话已切换，短暂加载也可能让结果丢失。 | 核实完整正文，等待加载，按保存的地址找回近期会话。 |
@@ -17,6 +18,31 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 | [v1.2.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.2.0) | Codex 缺少在独立桌面调用已登录 Gemini 应用的入口。 | 首次提供 CLI 和 MCP，支持对话、任务、查询、停止与登录复用。 |
 
 Multiple windows share one Gemini view. Polling advances the queue. Releasing tracking does not guarantee remote cancellation.
+
+## v1.4.2 — Recovery from invalid replies and disconnected clients
+
+**解决的问题**　后台脚本返回异常状态时，同一个问题可能发两次。只有完成标记而没有答案的回包还可能被当成成功。关闭客户端后，旧进程仍可能继续等到聊天超时。
+
+**触发场景**　旧版会把后台返回的字段直接合并到任务记录中。如果提交时意外收到表示应用就绪的 `ready`，下一次扫描可能跳过这条记录。如果脚本只返回 `completed` 却没有有效答案，原问题会被提前移除。两种情况下重试都可能创建第二个任务。另一个场景是 Codex 取消等待或关闭连接时，正在等待的 MCP 线程仍会继续轮询。
+
+**处理方式**　提交、查询和停止分别校验允许的状态。脚本不能改写任务号、提问、模式和队列字段。完成时必须有非空文本。已有会话地址时，完成或取消回包必须带回同一地址。提交结果不明确时保留原任务号并返回 `submission_unknown`，查询结果暂时无法核实时返回 `unavailable`。收到取消等待通知或连接关闭后，中断本次同步等待。启动 Gemini 前还会再次检查普通桌面，启动后仍找不到应用时明确报告未发送。
+
+**验证与复现**　在离线副本上分别注入 `{"status":"ready"}` 和 `{"status":"completed","pid":4242}`，随后再次提交同一问题。v1.4.1 两组测试都调用两次发送。v1.4.2 每组只发送一次，第二次调用查询原任务。新增测试还覆盖地址错配、无答案、伪造任务字段、启动中出现普通桌面窗口、MCP 取消和输入流关闭。
+
+**实机检查**　37 项离线测试通过。另用两个独立 Codex 进程同时请求普通对话和任务。两个任务号分别取回了预期答案，只生成两条记录。测试结束时队列为空，前台窗口保持不变。
+
+**适用范围**　异常回包由离线测试模拟，无法据此推断它在真实 Gemini 中的出现频率。结束等待不会撤销已排队或提交的工作，也不会强行打断正在进行的桌面操作。判断不清时应保留原任务号，避免重新提问。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.4.2/tests)
+
+### Changes
+
+- Validate each worker reply against its action. Ignore unexpected fields and preserve the original job ID when a reply is incomplete.
+- Require a nonempty answer and, when known, a matching conversation address before accepting a final response.
+- Interrupt the local chat wait when the MCP caller cancels or disconnects. Submitted work stays retrievable.
+- Recheck desktop isolation before launching Gemini and report an unsuccessful launch without leaving an unsent job active.
+
+[Compare v1.4.1 → v1.4.2](https://github.com/Uderwood-TZ/gemini-desktop-bridge/compare/v1.4.1...v1.4.2)
 
 ## v1.4.1 — Quicker queue checks and accurate status detection
 
