@@ -16,6 +16,8 @@ If the initial Task disclosure appears, summarize its use of connected applicati
 Never delegate activities intended to manipulate the user's visible desktop. If a submission is uncertain, inspect its existing job before retrying. Distinguish directly retrieved Gemini results from the assistant's own work.
 
 <!-- Retrieval -->
+After a send interruption, the bridge can withhold a previous answer even when the text matches. Continue polling your own job ID while a new conversation is being verified. Never issue a second send or a stop to resolve that wait. If a requested stop has no verified address, report that it has not been confirmed.
+
 If the client stops waiting, keep the original job ID. A cancelled MCP call does not cancel queued or submitted work. After an inconsistent worker response, use `get_job` on that same ID. Never treat an empty or unverified reply as a completed answer.
 
 If another window is busy, submit your own request once. In chat and Task mode, retain the returned job ID. Poll that ID with `get_job` every 3–5 seconds for `queued`, `submitting`, `running`, `submission_unknown` or a transient `unavailable`. Polling a queued ID advances work in order. If another window needs confirmation, leave its decision to that window. Do not cancel, detach or report another job as your result. A queued job expires unsent after 10 minutes. Report `queue_expired` and stop polling. Never resubmit just because a poll timed out.

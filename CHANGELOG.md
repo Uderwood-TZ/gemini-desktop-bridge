@@ -8,6 +8,7 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 
 | 版本 | 当时的问题或需求 | 这一版做了什么 |
 | --- | --- | --- |
+| [v1.4.3](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.3) | 重复提问时如果发送中断，旧答案可能被当成新答案，停止操作也可能指向旧会话。 | 记录发送前的会话，排除旧地址，停止前先确认目标。 |
 | [v1.4.2](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.2) | 后台异常回包可能导致重复发送或空答案，断开客户端后仍在轮询。 | 核验状态、答案和会话，保留原任务号，停止已断开客户端的等待。 |
 | [v1.4.1](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.1) | 历史记录过多时新请求拿不到锁，重复等待会占满工作线程，正文里的状态词还可能让轮询停不下来。 | 跳过未变化的已完成记录，重复等待直接返回任务号，区分消息正文和界面提示。 |
 | [v1.4.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.0) | 多个 Codex 窗口抢用一个 Gemini 窗口，后来的请求长时间等待或直接失败。 | 引入跨窗口队列和独立任务号，空白对话超过阈值后自动释放跟踪。 |
@@ -18,6 +19,36 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 | [v1.2.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.2.0) | Codex 缺少在独立桌面调用已登录 Gemini 应用的入口。 | 首次提供 CLI 和 MCP，支持对话、任务、查询、停止与登录复用。 |
 
 Multiple windows share one Gemini view. Polling advances the queue. Releasing tracking does not guarantee remote cancellation.
+
+## v1.4.3 — Keep repeated questions tied to their own conversations
+
+**解决的问题**　同一句话问第二次时，若恰好在发送阶段中断，查询可能取回第一次的回答。取消请求在地址未确认时也可能误操作另一个会话。
+
+**触发场景**　第一次提问已在会话 A 完成。第二次发送相同文字时，后台状态停在 `submitting` 或 `submission_unknown`，还没有保存新地址。旧版只核对当前页面最后一个提问及回答完成标志，遇到仍显示 A 的界面时可能错误地报告完成。
+
+**处理方式**　发送前再次检查当前页面并在本地记录前一会话的地址。恢复时，插件检查新地址是否属于前一页面或以前完成的任务。中断后暂时没有地址的答案不会被直接返回。识别到新地址 B 后继续使用原任务号。停止操作先查询并核实地址，无法确认时不会点击停止。
+
+**验证与复现**　用相同提问分别模拟旧地址、无地址、已确认的新地址、地址错配和稍后出现的新地址。v1.4.2 在前两组误收旧答案。新版拦住这两组和地址错配，同时正确接收两组新地址的答案。另测中断后恢复、旧索引升级、停止前核验以及多次失配后的排队恢复。停止操作仅用模拟对象验证。
+
+**写入中断**　模拟发送后任务文件被暂时锁住。旧逻辑可能直接返回写入异常，调用方拿不到原任务号。新版本返回 `state_write_failed` 和已保存的任务号。恢复写入后，第一次查询看到 A 时不采纳旧答案，第二次查询看到 B 时取回新答案，全程只有一次发送。
+
+**实机检查**　46 项离线测试通过。另用本地插件执行四次真实请求。两个 Codex 进程分别通过普通对话和任务模式发送相同文字，两者均返回预期答案，会话地址不同，前台窗口保持不变。随后又在普通对话中重复同一问题，Gemini 持续忙碌且无会话地址和正文，插件未返回旧答案，约两分钟后按 `no_conversation` 规则解除跟踪。再提交一条不同的问题，约 116 秒后通过原任务号取回正确答案。最终排队数为零，临时发送记录已清除。
+
+**两种等待的区别**　已有回答但不能确认归属时，适用下方的 15 秒核验规则。普通对话完全没有地址和正文时，仍按原有的两分钟空白对话规则处理。后者可能放弃一次迟到的真实回复，不能保证 Gemini 的响应速度。
+
+**适用范围**　如果收到的结果持续无法与新会话对应，至少三次核验且首末相隔 15 秒后，插件解除本地跟踪，不自动重发。此规则只限制会话归属不明的结果。正常回答仍可继续生成，原请求仍可能在 Gemini 中运行。旧任务记录缺失时，无法从历史索引判断所有历史地址。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.4.3/tests)
+
+### Changes
+
+- Save the previous view before sending. Reject answers that point back to a prior job and wait for a new conversation after an interrupted send.
+- Check an unbound request before attempting to stop it. A matching prompt alone cannot authorize a click.
+- Return the existing job ID after a failed state update so a client can poll without submitting the question again.
+- Add a local address fingerprint to the history index. The temporary send checkpoint stores the previous address and is removed after binding or terminal completion.
+- In four live calls, three answers were recovered. One empty chat timed out without an answer. The next request completed using its original job ID.
+
+[Compare v1.4.2 → v1.4.3](https://github.com/Uderwood-TZ/gemini-desktop-bridge/compare/v1.4.2...v1.4.3)
 
 ## v1.4.2 — Recovery from invalid replies and disconnected clients
 

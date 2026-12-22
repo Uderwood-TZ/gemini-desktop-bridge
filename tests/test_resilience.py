@@ -30,7 +30,8 @@ class RecoveryTests(unittest.TestCase):
         self.addCleanup(state.stop)
 
     def test_wrong_action_reply_is_not_a_second_submission(self):
-        responses = [{"status": "ready"}, {"status": "running"}, {"status": "completed", "answer": "ok"}]
+        responses = [{"status": "ready"}, {"status": "running", "conversation": "new"},
+                     {"status": "completed", "answer": "ok", "conversation": "new"}]
         with patch.object(self.bridge, "desktop", side_effect=responses) as worker:
             first = self.bridge.start("task", "p")
             retry = self.bridge.start("task", "p")
@@ -39,6 +40,154 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(first["job_id"], retry["job_id"])
         self.assertEqual([c.args[0] for c in worker.call_args_list], ["submit", "poll", "poll"])
         self.assertEqual(result["answer"], "ok")
+
+    def test_unknown_send_cannot_reuse_a_previous_answer(self):
+        b = self.bridge
+        old = "https://gemini.google.com/app/old"
+        new = "https://gemini.google.com/app/new"
+        with patch.object(b, "desktop", side_effect=[
+                {"status": "completed", "conversation": old, "answer": "old answer"},
+                {"status": "submission_unknown"},
+                {"status": "completed", "conversation": old, "answer": "old answer"},
+                {"status": "running"},
+                {"status": "completed", "answer": "unverified"},
+                {"status": "completed", "conversation": new, "answer": "new answer"}]) as worker:
+            original = b.start("chat", "same")
+            repeat = b.start("chat", "same")
+            self.assertNotEqual(repeat["job_id"], original["job_id"])
+            for _ in range(3):
+                view = b.get_job(repeat["job_id"])
+                self.assertNotIn("answer", view)
+                self.assertNotIn("conversation", b.read_job(repeat["job_id"]))
+            self.assertEqual(b.get_job(repeat["job_id"])["answer"], "new answer")
+            self.assertEqual(b.get_job(original["job_id"])["answer"], "old answer")
+            self.assertEqual([c.args[0] for c in worker.call_args_list], ["submit"]*2 + ["poll"]*4)
+
+    def test_crash_and_no_address_never_adopts_anonymous_completion(self):
+        b = self.bridge
+        key = "gd-" + "e"*32
+        b.save_job({"job_id": key, "status": "submitting", "mode": "chat", "prompt": "same"})
+        with patch.object(b, "desktop", side_effect=[
+                OSError("disconnected"),
+                {"status": "completed", "answer": "old answer"},
+                {"status": "completed", "answer": "verified", "conversation": "B"}]) as worker:
+            self.assertEqual(b.get_job(key)["status"], "unavailable")
+            self.assertNotIn("answer", b.get_job(key))
+            self.assertEqual(b.get_job(key)["answer"], "verified")
+            self.assertTrue(all(c.args[0] == "poll" for c in worker.call_args_list))
+
+    def test_unbound_stop_never_clicks_a_prior_job(self):
+        with patch.object(self.bridge, "desktop", side_effect=[
+                {"status": "completed", "conversation": "A", "answer": "old"},
+                {"status": "submission_unknown"}, {"status": "running", "conversation": "A"}]) as worker:
+            self.bridge.start("task", "repeated")
+            current = self.bridge.start("task", "repeated")
+            result = self.bridge.stop_job(current["job_id"])
+            self.assertNotEqual(result["status"], "cancelled")
+            self.assertEqual(worker.call_args_list[-1].args[0], "poll")
+
+    def test_interrupted_send_rejects_untracked_previous_view_then_binds(self):
+        b = self.bridge
+        key = "gd-"+"4"*32
+        b.save_job({"job_id": key, "status": "submitting", "mode": "chat", "prompt": "same",
+                    "expect_checkpoint": True})
+        with patch.object(b, "desktop", side_effect=[
+                {"status": "completed", "conversation": "A", "answer": "old"},
+                {"status": "completed", "conversation": "A", "answer": "old"},
+                {"status": "completed", "conversation": "B", "answer": "new"}]):
+            self.assertEqual(b.get_job(key)["status"], "unavailable")
+            b.checkpoint_file(key).write_text('{"previous":"A"}', encoding="utf-8")
+            self.assertNotIn("answer", b.get_job(key))
+            self.assertEqual(b.get_job(key)["answer"], "new")
+            self.assertFalse(b.checkpoint_file(key).exists())
+
+    def test_acknowledgement_without_an_address_waits_for_identity(self):
+        b = self.bridge
+        key = "gd-"+"8"*32
+        b.save_job({"job_id": key, "status": "running", "mode": "chat", "prompt": "same"})
+        b.checkpoint_file(key).write_text('{"previous":"A"}', encoding="utf-8")
+        with patch.object(b, "desktop", side_effect=[
+                {"status": "unavailable", "conversation": "A"},
+                {"status": "completed", "answer": "no address yet"},
+                {"status": "completed", "answer": "verified", "conversation": "B"}]):
+            self.assertNotIn("answer", b.get_job(key))
+            self.assertNotIn("conversation", b.read_job(key))
+            self.assertNotIn("answer", b.get_job(key))
+            self.assertEqual(b.get_job(key)["answer"], "verified")
+
+    def test_unverified_answer_yields_queue_without_replay(self):
+        b = self.bridge
+        with patch.object(b, "desktop", side_effect=[
+                {"status": "submission_unknown"}, {"status": "completed", "answer": "unverified"},
+                {"status": "completed", "answer": "unverified"},
+                {"status": "completed", "answer": "unverified"}, {"status": "running"}]) as worker:
+            old = b.start("chat", "same")
+            waiting = b.start("task", "next")
+            self.assertEqual(waiting["status"], "queued")
+            self.assertEqual(b.get_job(old["job_id"])["status"], "unavailable")
+            later = time.time_ns() + (b.IDENTITY_GRACE + 1)*10**9
+            with patch.object(b.time, "time_ns", return_value=later):
+                self.assertEqual(b.get_job(waiting["job_id"])["status"], "running")
+            detached = b.get_job(old["job_id"])
+            self.assertEqual(detached["reason"], "session_changed")
+            self.assertNotIn("answer", detached)
+            self.assertEqual([c.kwargs["prompt"] for c in worker.call_args_list if c.args[0] == "submit"],
+                             ["same", "next"])
+
+    def test_index_upgrades_without_storing_plain_addresses(self):
+        b = self.bridge
+        old = "gd-"+"a"*32
+        address = "https://gemini.google.com/app/old-test-id"
+        b.save_job({"job_id": old, "mode": "chat", "status": "completed", "conversation": address})
+        stat = b.job_file(old).stat()
+        index = self.state / "history-index.json"
+        index.write_text(json.dumps({old: [stat.st_mtime_ns, stat.st_size]}), encoding="utf-8")
+        self.assertTrue(b.address_was_used(address))
+        self.assertFalse(b.address_was_used(address+"2"))
+        self.assertNotIn(address, index.read_text(encoding="utf-8"))
+
+    def test_write_failure_after_send_keeps_id_and_never_returns_old_answer(self):
+        b = self.bridge
+        real_replace = b.os.replace
+        deny_once = False
+        def commit(source, target):
+            nonlocal deny_once
+            if deny_once and target.name.startswith("gd-"):
+                deny_once = False
+                raise PermissionError("simulated locked record")
+            return real_replace(source, target)
+
+        responses = iter([{"status": "completed", "answer": "old", "conversation": "A"},
+                          {"status": "completed", "answer": "correct", "conversation": "B"}])
+        def worker(action, **kwargs):
+            nonlocal deny_once
+            if action == "submit":
+                b.checkpoint_file(kwargs["job_id"]).write_text('{"previous":"A"}', encoding="utf-8")
+                deny_once = True
+                return {"status": "running", "conversation": "B"}
+            return next(responses)
+
+        with patch.object(b, "desktop", side_effect=worker) as api, patch.object(b.os, "replace", side_effect=commit):
+            started = b.start("task", "same")
+            self.assertEqual(started["status"], "unavailable")
+            self.assertEqual(started["reason"], "state_write_failed")
+            key = started["job_id"]
+            self.assertEqual(b.read_job(key)["status"], "submitting")
+            self.assertFalse(b.job_file(key).with_suffix(".tmp").exists())
+            self.assertTrue(b.checkpoint_file(key).exists())
+            self.assertNotIn("answer", b.get_job(key))
+            self.assertEqual(b.get_job(key)["answer"], "correct")
+            self.assertFalse(b.checkpoint_file(key).exists())
+            self.assertEqual([c.args[0] for c in api.call_args_list], ["submit", "poll", "poll"])
+
+    def test_stop_verifies_address_before_requesting_cancellation(self):
+        with patch.object(self.bridge, "desktop", side_effect=[
+                {"status": "running"}, {"status": "running", "conversation": "B"},
+                {"status": "cancelled", "conversation": "B"}]) as worker:
+            job = self.bridge.start("task", "new")
+            self.assertEqual(self.bridge.stop_job(job["job_id"])["status"], "cancelled")
+            self.assertEqual([c.args[0] for c in worker.call_args_list], ["submit", "poll", "stop"])
+            self.assertEqual(worker.call_args_list[-1].kwargs["conversation"], "B")
 
     def test_completed_without_answer_does_not_erase_pending_task(self):
         with patch.object(self.bridge, "desktop", side_effect=[

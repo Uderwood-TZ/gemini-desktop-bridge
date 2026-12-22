@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import hashlib
 import json
 import msvcrt
 import os
@@ -21,13 +22,14 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
 JOB_STATES = TERMINAL | {"queued", "submitting", "running", "submission_unknown", "needs_confirmation",
                          "unavailable", "session_changed", "cancellation_pending", "needs_start"}
 CHAT_WAITER = threading.Lock()
 QUEUE_TTL = 600
 EMPTY_CHAT_TIMEOUT = 120
+IDENTITY_GRACE = 15
 
 
 class DesktopError(RuntimeError):
@@ -39,6 +41,10 @@ class DesktopBusy(DesktopError):
 
 
 class InvalidRecord(DesktopError):
+    pass
+
+
+class StateWriteError(DesktopError):
     pass
 
 
@@ -157,6 +163,10 @@ def pending_file(job_id):
     return job_file(job_id).with_name("pending-" + job_id + ".json")
 
 
+def checkpoint_file(job_id):
+    return job_file(job_id).with_name("send-" + job_id + ".json")
+
+
 def load_record(path, job_id, pending=False):
     try:
         job = json.loads(path.read_text(encoding="utf-8"))
@@ -167,7 +177,8 @@ def load_record(path, job_id, pending=False):
             or not isinstance(job.get("status"), str)
             or job["status"] not in JOB_STATES
             or not isinstance(job.get("conversation", ""), str)
-            or any(type(job.get(key, 0)) is not int for key in ("empty_since_ns", "empty_checks"))
+            or any(type(job.get(key, 0)) is not int for key in
+                   ("empty_since_ns", "empty_checks", "identity_since_ns", "identity_checks"))
             or (job["status"] == "queued") != pending
             or (pending and type(job.get("queued_ns")) is not int)
             or (job["status"] not in TERMINAL and
@@ -190,17 +201,30 @@ def save_job(job):
     waiting = pending_file(job["job_id"])
     path = waiting if job["status"] == "queued" else job_file(job["job_id"])
     temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-    os.replace(temp, path)
+    try:
+        temp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, path)
+    except OSError as error:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise StateWriteError("Cannot persist the Gemini job. Check the local state directory.") from error
     if path != waiting:
         # Commit the real record first. Even after a crash it always wins on restart.
         waiting.unlink(missing_ok=True)
+        if job["status"] in TERMINAL or job.get("conversation"):
+            checkpoint_file(job["job_id"]).unlink(missing_ok=True)
 
 
-def active_job():
+def address_key(address):
+    return hashlib.sha256(address.encode("utf-8", "surrogatepass")).hexdigest() if address else ""
+
+
+def scan_jobs():
     """Skip only unchanged terminal files. The index never holds prompts or replies."""
     if not STATE.is_dir():
-        return None
+        return None, {}
     index = STATE / "history-index.json"
     try:
         cached = json.loads(index.read_bytes())
@@ -218,7 +242,11 @@ def active_job():
             key = entry.name[:-5]
             stat = entry.stat()
             signature = [stat.st_mtime_ns, stat.st_size]
-            if cached.get(key) != signature:
+            previous = cached.get(key)
+            if (isinstance(previous, list) and len(previous) == 3 and previous[:2] == signature
+                    and isinstance(previous[2], str) and (not previous[2] or re.fullmatch("[0-9a-f]{64}", previous[2]))):
+                history[key] = previous
+            else:
                 try:
                     job = load_record(Path(entry.path), key)
                 except InvalidRecord:
@@ -227,7 +255,7 @@ def active_job():
                     if active is None:
                         active = job
                     continue
-            history[key] = signature
+                history[key] = [*signature, address_key(job.get("conversation"))]
     if history != cached:
         # An index write failure affects only the cost of the next scan.
         try:
@@ -236,7 +264,18 @@ def active_job():
             os.replace(temp, index)
         except OSError:
             pass
-    return active
+    return active, history
+
+
+def active_job():
+    return scan_jobs()[0]
+
+
+def address_was_used(address):
+    with queue_lock():
+        _, history = scan_jobs()
+        fingerprint = address_key(address)
+        return any(row[2] == fingerprint for row in history.values())
 
 
 def expire_waiting(job):
@@ -325,9 +364,45 @@ ACTION_STATES = {
 }
 
 
+class UnverifiedConversation(DesktopError):
+    pass
+
+
+def check_first_address(job, address):
+    # The worker checkpoints the previous view immediately before it clicks Send.
+    # A lost process may have left the old question and its Copy button visible.
+    path = checkpoint_file(job["job_id"])
+    if path.exists():
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8-sig"))["previous"]
+        except (KeyError, ValueError, TypeError, RecursionError):
+            raise UnverifiedConversation("Invalid send checkpoint.") from None
+        if not isinstance(previous, str) or (previous and previous == address):
+            raise UnverifiedConversation("The view still shows the previous conversation.")
+    elif job.get("expect_checkpoint"):
+        raise UnverifiedConversation("The send attempt was interrupted before it could be verified.")
+    if address_was_used(address):
+        raise UnverifiedConversation("This conversation already belongs to an earlier job.")
+
+
+def retry_identity(job):
+    now = time.time_ns()
+    since = job.setdefault("identity_since_ns", now)
+    job["identity_checks"] = job.get("identity_checks", 0) + 1
+    if job["identity_checks"] >= 3 and now - since >= IDENTITY_GRACE * 10**9:
+        return release_changed_session({"status": "session_changed"})
+    return {"status": "unavailable",
+            "message": "Waiting for a distinct Gemini conversation. Poll the same job ID. Do not resend."}
+
+
 def job_action(job, action, **arguments):
     """Worker IPC may report progress, never replace a job's local identity or input."""
+    if action == "submit":
+        arguments["job_id"] = job["job_id"]
     reply = desktop(action, **arguments)
+    if action == "submit":
+        # The worker returned. A crash before this point leaves the durable guard set.
+        job.pop("expect_checkpoint", None)
     status = reply.get("status") if isinstance(reply, dict) else None
     if not isinstance(status, str) or status not in ACTION_STATES[action]:
         raise DesktopError(f"Unexpected worker response during {action}. Keep the original job ID.")
@@ -340,7 +415,12 @@ def job_action(job, action, **arguments):
         raise DesktopError("Worker reported a different conversation. Tracking retained.")
     if status in ("completed", "cancelled") and job.get("conversation") and not address:
         raise DesktopError("The last worker result omitted the saved conversation. Tracking retained.")
-    if address:
+    if not job.get("conversation") and status in {"completed", "running", "needs_confirmation"}:
+        if address:
+            check_first_address(job, address)
+        elif status == "completed" and (job.get("unconfirmed_send") or checkpoint_file(job["job_id"]).exists()):
+            raise UnverifiedConversation("The repeated prompt has no verified new address.")
+    if address and status in {"running", "completed", "needs_confirmation", "cancelled", "cancellation_pending"}:
         result["conversation"] = address
     if status == "completed":
         answer = reply.get("answer")
@@ -355,8 +435,12 @@ def job_action(job, action, **arguments):
 def refresh(job):
     if job["status"] in TERMINAL:
         return job
+    if job["status"] in {"submitting", "submission_unknown"} and not job.get("conversation"):
+        job["unconfirmed_send"] = True
     try:
         observed = job_action(job, "poll", prompt=job["prompt"], mode=job["mode"], conversation=job.get("conversation", ""))
+    except UnverifiedConversation:
+        observed = retry_identity(job)
     except (RuntimeError, subprocess.SubprocessError, OSError) as error:
         observed = {"status": "unavailable", "message": str(error)}
     if observed["status"] == "error":
@@ -364,6 +448,9 @@ def refresh(job):
     observed = check_chat_progress(job, observed)
     job.pop("message", None)
     job.update(release_changed_session(observed))
+    if job.get("conversation") or job["status"] in TERMINAL:
+        for key in ("unconfirmed_send", "expect_checkpoint", "identity_checks", "identity_since_ns"):
+            job.pop(key, None)
     if job["status"] in TERMINAL:
         job.pop("prompt", None)
     with queue_lock():
@@ -414,6 +501,7 @@ def advance(job_id):
         if job["status"] != "queued":
             return
         job["status"] = "submitting"
+        job["expect_checkpoint"] = True
         save_job(job)
     try:
         result = job_action(job, "submit", mode=job["mode"], prompt=job["prompt"])
@@ -429,6 +517,17 @@ def advance(job_id):
 
 
 def get_job(job_id):
+    # A previously durable ID remains the only safe way to recover after a
+    # failed commit. In particular, the Send click may already have happened.
+    job_file(job_id)
+    try:
+        return poll_saved_job(job_id)
+    except StateWriteError:
+        return {"job_id": job_id, "status": "unavailable", "reason": "state_write_failed",
+                "message": "Could not update local tracking. Keep this job ID and poll again. Do not resend."}
+
+
+def poll_saved_job(job_id):
     with queue_lock():
         job = expire_waiting(read_job(job_id))
         if job["status"] in TERMINAL:
@@ -460,6 +559,12 @@ def stop_job(job_id):
         job = read_job(job_id)
         if job["status"] in TERMINAL:
             return public_job(job)
+        if not job.get("conversation"):
+            job = refresh(job)
+            if job["status"] not in ("running", "cancellation_pending"):
+                return public_job(job)
+            if not job.get("conversation"):
+                return {**public_job(job), "message": "No verified conversation address. Stop was not clicked."}
         result = job_action(job, "stop", mode=job["mode"], prompt=job["prompt"], conversation=job.get("conversation", ""))
         if result["status"] == "error":
             raise DesktopError(result.get("message", "Gemini stop failed."))

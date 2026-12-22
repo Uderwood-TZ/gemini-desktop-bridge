@@ -390,6 +390,20 @@ function Get-JobView([string]$prompt, [string]$mode, [string]$conversation) {
     return (@{status='completed'; answer=$response} + $identity)
 }
 
+function Save-SendCheckpoint([string]$jobId, [string]$previous) {
+    # Older MCP clients don't pass an ID. Never derive a path from free-form text.
+    if (!$jobId) { return }
+    if ($jobId -cnotmatch '\Agd-[a-f0-9]{32}\z') { throw 'Invalid submission ID.' }
+    $root = [IO.Path]::GetDirectoryName($RequestFile)
+    $path = [IO.Path]::Combine($root, "send-$jobId.json")
+    $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes((@{previous=$previous} | ConvertTo-Json -Compress))
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+}
+
 function Submit-Prompt([string]$prompt, [string]$mode) {
     $nodes = @(Get-Nodes)
     if (Get-Login $nodes) { throw 'The isolated Gemini installation requires Google account sign-in.' }
@@ -406,6 +420,7 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
     if ($existing -and !(Is-Blank $existing)) { throw 'Gemini has an unsent draft. Complete or clear it before submitting another prompt.' }
     $newChat = Find-Named $nodes $newNames $types::Hyperlink
     if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
+    $previousUrl = (Get-Conversation $nodes).conversation
     Invoke-Control $newChat
     $buttonNames = if ($mode -eq 'task') { @('任务', 'Tasks', 'Task') } else { @('对话', 'Chat') }
     $toggleButton = $null
@@ -444,7 +459,14 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
         }
     }
     if (!$send) { throw 'The exact prompt could not be verified in Gemini. A draft may remain visible; no send was attempted.' }
+    if ((Get-Confirmation $nodes) -or (Get-LatestQuery $nodes)) {
+        throw 'Gemini changed views while preparing the message. No send was attempted.'
+    }
     $priorUrl = (Get-Conversation $nodes).conversation
+    if ($priorUrl -and $priorUrl -ceq $previousUrl) {
+        throw 'The previous conversation is still active. No send was attempted.'
+    }
+    Save-SendCheckpoint $request.job_id $previousUrl
     $script:sendAttempted = $true
     Invoke-Control $send
     $acknowledged = $false
@@ -456,7 +478,7 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
         if (Query-Matches $nodes $prompt) {
             $acknowledged = $true
             $identity = Get-Conversation $nodes
-            if ($identity.conversation -and $identity.conversation -cne $priorUrl) {
+            if ($identity.conversation -and $identity.conversation -cne $priorUrl -and $identity.conversation -cne $previousUrl) {
                 return (@{status='running'} + $identity)
             }
         }
@@ -467,6 +489,7 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
 }
 
 function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
+    if (!$conversation) { return @{status='unavailable'; message='No verified conversation address. Stop was not clicked.'} }
     $view = Get-JobView $prompt $mode $conversation
     if ($view.status -ne 'running') { return $view }
     $nodes = @(Get-Nodes)

@@ -10,7 +10,7 @@ if ($errors) { throw $errors[0] }
 $functions = @('Get-LatestQuery', 'Normalize-Query', 'Query-Matches', 'Conversation-Url',
                'Find-Named', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
                'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
-               'Test-MessageElement', 'Get-LatestBodyIndex')
+               'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint')
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in $functions) {
         . ([scriptblock]::Create($statement.Extent.Text))
@@ -99,7 +99,27 @@ if ($view.status -ne 'running' -or $view.conversation -cne $url -or $script:read
     throw 'Navigation retry failed.'
 }
 
+function Get-Nodes { return $query + @($old, $copy, (New-TestNode $types::Button '' 'Stop response')) }
+function Get-Response { throw 'Read a partial response while Gemini was still generating.' }
+if ((Get-JobView $prompt 'chat' $url).status -ne 'running') { throw 'Premature completion.' }
+
+$jobId = 'gd-' + [guid]::NewGuid().ToString('N')
+$RequestFile = Join-Path ([IO.Path]::GetTempPath()) 'synthetic-request.json'
+$checkpoint = Join-Path ([IO.Path]::GetTempPath()) "send-$jobId.json"
+try {
+    Save-SendCheckpoint $jobId $url
+    if ((Get-Content -LiteralPath $checkpoint -Raw | ConvertFrom-Json).previous -cne $url) {
+        throw 'Previous conversation was lost.'
+    }
+    $duplicate = $false
+    try { Save-SendCheckpoint $jobId 'another' } catch { $duplicate = $true }
+    if (!$duplicate) { throw 'A repeated send replaced the first checkpoint.' }
+} finally {
+    if (Test-Path -LiteralPath $checkpoint) { Remove-Item -LiteralPath $checkpoint }
+}
+
 function Get-JobView { return @{status='running';conversation=$url} }
 function Get-Conversation { return @{conversation='https://gemini.google.com/app/other'} }
 function Invoke-Control { throw 'Stop invoked on an unrelated conversation.' }
+if ((Stop-JobView $prompt 'chat' '').status -ne 'unavailable') { throw 'Stopped an unbound conversation.' }
 if ((Stop-JobView $prompt 'chat' $url).status -ne 'unavailable') { throw 'Unsafe cancellation.' }

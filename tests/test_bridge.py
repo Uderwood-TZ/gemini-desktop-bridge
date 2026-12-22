@@ -230,7 +230,7 @@ class BridgeTests(unittest.TestCase):
             finally:
                 child.communicate("\n", timeout=5)
             self.assertEqual(self.bridge.get_job(results[0]["job_id"])["status"], "running")
-            api.assert_called_once_with("submit", mode="task", prompt="one")
+            api.assert_called_once_with("submit", mode="task", prompt="one", job_id=results[0]["job_id"])
 
     def test_cached_answer_while_busy_and_expired_queue_never_sends(self):
         with patch.object(self.bridge, "desktop", return_value={"status": "completed", "answer": "ok"}) as api:
@@ -253,7 +253,8 @@ class BridgeTests(unittest.TestCase):
         job = self.bridge.read_job(key)
         job["status"] = "submitting"
         self.bridge.job_file(key).write_text(json.dumps(job), encoding="utf-8")
-        with patch.object(self.bridge, "desktop", return_value={"status": "completed", "answer": "ok"}) as api:
+        with patch.object(self.bridge, "desktop", return_value={
+                "status": "completed", "answer": "ok", "conversation": "verified"}) as api:
             self.assertEqual(self.bridge.get_job(key)["status"], "completed")
             self.assertFalse(pending.exists())
             self.assertEqual([c.args[0] for c in api.call_args_list], ["poll"])
@@ -269,8 +270,9 @@ class BridgeTests(unittest.TestCase):
                 self.bridge.get_job(key)
             self.assertEqual(self.bridge.job_file(key).read_text(encoding="utf-8"), data)
         with patch.object(self.bridge, "desktop", return_value={"status": "running"}) as api:
-            self.assertEqual(self.bridge.start("chat", "real")["status"], "running")
-            api.assert_called_once_with("submit", mode="chat", prompt="real")
+            result = self.bridge.start("chat", "real")
+            self.assertEqual(result["status"], "running")
+            api.assert_called_once_with("submit", mode="chat", prompt="real", job_id=result["job_id"])
 
     def test_unchanged_history_is_not_reparsed_and_index_is_disposable(self):
         self.state.mkdir()
@@ -459,7 +461,7 @@ server.serve()
         with patch.object(self.bridge, "desktop", return_value={"status": "error", "message": "Google sign-in required"}) as api:
             result = self.bridge.start("chat", "sample prompt")
         self.assertEqual(result["status"], "failed")
-        api.assert_called_once_with("submit", mode="chat", prompt="sample prompt")
+        api.assert_called_once_with("submit", mode="chat", prompt="sample prompt", job_id=result["job_id"])
 
     def test_shutdown_does_not_close_main_desktop(self):
         with patch.object(self.bridge, "gemini_windows", return_value=[{"pid": 1234, "window": 5}]), \
