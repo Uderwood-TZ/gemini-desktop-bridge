@@ -253,7 +253,8 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
     if (Get-Login $nodes) { throw 'The isolated Gemini installation requires Google account sign-in.' }
     if (Get-LoginPending $nodes) { throw 'The isolated Gemini installation is waiting for its Google authorization callback.' }
     if (Get-Confirmation $nodes) { throw 'Gemini is awaiting a task onboarding confirmation.' }
-    if (Get-Busy $nodes) { throw 'Gemini is currently generating a response. Check the active conversation first.' }
+    # The server has already checked its tracked jobs under the desktop lock.
+    # A previously detached conversation may still be generating on this view.
     $existing = Find-Composer $nodes
     for ($i = 0; $i -lt 8 -and $existing -and !(Is-Blank $existing); $i++) {
         Start-Sleep -Milliseconds 250
@@ -266,16 +267,23 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
     Invoke-Control $newChat
     $buttonNames = if ($mode -eq 'task') { @('任务', 'Tasks', 'Task') } else { @('对话', 'Chat') }
     $toggleButton = $null
-    for ($i = 0; $i -lt 16 -and !$toggleButton; $i++) {
+    for ($i = 0; $i -lt 24; $i++) {
         Start-Sleep -Milliseconds 250
         $nodes = @(Get-Nodes)
+        if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
         $toggleButton = Find-Named $nodes $buttonNames $types::Button
+        $edit = Find-Composer $nodes
+        $oldQuery = $nodes | Where-Object { $_.Current.ClassName -match '\bscreen-reader-user-query-label\b' } | Select-Object -First 1
+        if ($toggleButton -and $edit -and (Is-Blank $edit) -and !$oldQuery) { break }
+        $toggleButton = $null
     }
-    if (!$toggleButton) { throw "Gemini $mode mode is unavailable on this account." }
+    if (!$toggleButton) { throw "A fresh Gemini $mode conversation could not be verified. No prompt was sent." }
     $toggle = $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
     if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
     Start-Sleep -Milliseconds 600
     $nodes = @(Get-Nodes)
+    if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
+    if ($nodes | Where-Object { $_.Current.ClassName -match '\bscreen-reader-user-query-label\b' } | Select-Object -First 1) { throw 'The previous Gemini conversation is still selected. No prompt was sent.' }
     $toggleButton = Find-Named $nodes $buttonNames $types::Button
     if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
         throw 'Could not verify the selected Gemini mode.'

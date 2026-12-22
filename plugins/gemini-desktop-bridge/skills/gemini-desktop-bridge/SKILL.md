@@ -7,6 +7,8 @@ Use `status` to check the isolated app and account. Use `chat` for a normal conv
 
 Always use the isolated local app. The bridge must refuse to operate on the ordinary input desktop or switch desktops. Every Codex conversation shares the app's login session; do not reauthorize solely because a new Codex conversation starts. Send only the prompt and context the user authorized sharing. The bridge creates a new Gemini conversation and tracks one outstanding job at a time.
 
+If status shows `busy: true` but no `active_job`, submit the user's new prompt normally. The worker navigates away from the old busy view and verifies a fresh blank conversation before sending. No tracking-release confirmation is needed for this case.
+
 If status is `needs_login`, explain that Google may request one-time sign-in. Call `authorize` only after the user explicitly permits the official sign-in page to open in their default browser. If it remains pending, the initial setup guide explains the one-time manual sign-in procedure. Never request passwords, cookies, authorization codes, or session files in chat.
 
 If the initial Task disclosure appears, summarize its use of connected applications and potential data sharing with third parties. Call `confirm_task_onboarding` only after the user explicitly accepts that known first-use disclosure. This tool cannot approve task-specific permissions or actions. Report other confirmation requests to the user without switching the desktop or granting new permissions.
