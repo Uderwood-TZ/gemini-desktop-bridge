@@ -77,14 +77,19 @@ function Get-Nodes {
 }
 
 function Find-Named($nodes, [string[]]$names, $controlType = $null) {
+    # Read each accessible name once, preserving the requested order of controls.
+    $matchesByName = @{}
+    foreach ($node in $nodes) {
+        try {
+            $item = $node.Current
+            $name = $item.Name
+            if ($name -notin $names -or ($controlType -and $item.ControlType -ne $controlType)) { continue }
+            if ($name -eq $names[0]) { return $node }
+            if (!$matchesByName.ContainsKey($name)) { $matchesByName[$name] = $node }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
     foreach ($name in $names) {
-        foreach ($node in $nodes) {
-            try {
-                if ($node.Current.Name -eq $name -and (!$controlType -or $node.Current.ControlType -eq $controlType)) {
-                    return $node
-                }
-            } catch [System.Windows.Automation.ElementNotAvailableException] {}
-        }
+        if ($matchesByName.ContainsKey($name)) { return $matchesByName[$name] }
     }
     return $null
 }
@@ -155,19 +160,55 @@ function Get-Busy($nodes) {
     return Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', 'Gemini 正在输入', 'Gemini is typing', '停止任务', 'Stop task', '任务正在运行', 'Task is running')
 }
 
+function Get-LatestQuery($nodes) {
+    # The accessible label can be a shortened preview. Prefer its enclosing bubble.
+    $label = $null
+    for ($i = $nodes.Count - 1; $i -ge 0; $i--) {
+        $node = $nodes[$i]
+        $class = $node.Current.ClassName
+        if ($class -match '\bscreen-reader-user-query-label\b') {
+            if ($label) { break }
+            $label = $node
+        }
+        if ($class -match '\b(user-query-bubble-with-background|query-content)\b') { return $node }
+    }
+    return $label
+}
+
+function Normalize-Query([string]$value) {
+    return (($value -replace '[\u200B\uFEFF]', '') -replace '\s+', ' ').Trim()
+}
+
 function Query-Matches($nodes, [string]$prompt) {
-    $expected = $prompt -replace '\s+', ' '
-    foreach ($node in $nodes) {
-        if ($node.Current.ClassName -match '\bscreen-reader-user-query-label\b') {
-            $actual = ($node.Current.Name -replace '^(你说|You said)\s*[:：]?\s*', '') -replace '\s+', ' '
-            if ($actual.Trim() -ceq $expected.Trim()) { return $true }
+    $query = Get-LatestQuery $nodes
+    if (!$query) { return $false }
+    $expected = Normalize-Query $prompt
+    if (!$expected) { return $false }
+    if ($query.Current.ClassName -match '\bscreen-reader-user-query-label\b') {
+        $label = $query.Current.Name
+    } else {
+        $label = ''
+        $parts = foreach ($child in $query.FindAll($scope, $condition)) {
+            $item = $child.Current
+            if ($item.ClassName -match '\bscreen-reader-user-query-label\b') {
+                $label = $item.Name
+            } elseif ($item.ControlType -eq $types::Text) {
+                $item.Name
+            }
+        }
+        $body = Normalize-Query ($parts -join '')
+        if ($body) {
+            if ($body.Equals($expected, [StringComparison]::Ordinal)) { return $true }
+            # Some builds split paragraphs into text nodes without line separators.
+            return (Normalize-Query ($parts -join ' ')).Equals($expected, [StringComparison]::Ordinal)
         }
     }
-    return $false
+    $actual = Normalize-Query ($label -replace '^(你说|You said)\s*[:：]?\s*', '')
+    return $actual.Equals($expected, [StringComparison]::Ordinal)
 }
 
 function Conversation-Url([string]$value) {
-    if ($value -match '^https://gemini\.google\.com/app/[a-zA-Z0-9_-]+(?:[?#].*)?$') {
+    if ($value -match '^https://gemini\.google\.com/(?:u/\d+/)?app/[a-zA-Z0-9_-]+(?:[?#].*)?$') {
         return ($value -replace '[?#].*$', '')
     }
     return ''
@@ -189,11 +230,46 @@ function Find-ConversationLink($nodes, [string]$url) {
     foreach ($node in $nodes) {
         if ($node.Current.ControlType -eq $types::Hyperlink) {
             try {
-                if ((Conversation-Url (Get-Value $node)) -eq $url) { return $node }
+                if ((Conversation-Url (Get-Value $node)) -ceq $url) { return $node }
             } catch {}
         }
     }
     return $null
+}
+
+function Open-SavedConversation($nodes, [string]$url) {
+    if (!(Conversation-Url $url)) { return $false }
+    $link = Find-ConversationLink $nodes $url
+    if ($link) {
+        Invoke-Control $link
+        return $true
+    }
+    # Gemini removes recent links from the accessibility tree when the sidebar closes.
+    $open = Find-Named $nodes @('打开边栏', '打开侧边栏', 'Open sidebar', 'Expand sidebar') $types::Button
+    $pattern = $null
+    $expand = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
+    if (!$open -or !$open.Current.IsEnabled -or !$open.TryGetCurrentPattern($expand, [ref]$pattern)) { return $false }
+    [GeminiNative]::AssertIsolated()
+    $pattern.Expand()
+    try {
+        for ($i = 0; $i -lt 8; $i++) {
+            Start-Sleep -Milliseconds 300
+            $nodes = @(Get-Nodes)
+            $link = Find-ConversationLink $nodes $url
+            if (!$link) { continue }
+            $edit = Find-Composer $nodes
+            if (!$edit -or !(Is-Blank $edit) -or (Get-Busy $nodes) -or (Get-Confirmation $nodes)) { return $false }
+            Invoke-Control $link
+            return $true
+        }
+        return $false
+    } finally {
+        $close = Find-Named @(Get-Nodes) @('关闭边栏', '关闭侧边栏', 'Close sidebar', 'Collapse sidebar') $types::Button
+        if ($close -and $close.TryGetCurrentPattern($expand, [ref]$pattern)) {
+            [GeminiNative]::AssertIsolated()
+            $pattern.Collapse()
+        }
+    }
 }
 
 function Get-Response($nodes) {
@@ -219,27 +295,29 @@ function Get-Response($nodes) {
 }
 
 function Get-JobView([string]$prompt, [string]$mode, [string]$conversation) {
-    $nodes = @(Get-Nodes)
-    if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Gemini is awaiting confirmation. Review the request in the Gemini desktop app.'} }
-    if (!(Query-Matches $nodes $prompt) -and $conversation) {
-        $edit = Find-Composer $nodes
-        if (!(Get-Busy $nodes) -and (!$edit -or (Is-Blank $edit))) {
-            $link = Find-ConversationLink $nodes $conversation
-            if ($link) {
-                Invoke-Control $link
-                for ($i = 0; $i -lt 16; $i++) {
-                    Start-Sleep -Milliseconds 250
-                    $nodes = @(Get-Nodes)
-                    if (Query-Matches $nodes $prompt) { break }
-                }
+    # Navigation briefly removes the query from the accessibility tree.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $navigationAttempted = $false
+    while ($true) {
+        $nodes = @(Get-Nodes)
+        if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Gemini is awaiting confirmation. Review the request in the Gemini desktop app.'} }
+        if ((Get-Login $nodes) -or (Get-LoginPending $nodes)) {
+            return @{status='unavailable'; message='Gemini sign-in is unavailable. Tracking is retained.'}
+        }
+        $identity = Get-Conversation $nodes
+        if ((!$conversation -or $identity.conversation -ceq $conversation) -and (Query-Matches $nodes $prompt)) { break }
+        if ($timer.Elapsed.TotalSeconds -ge 6) {
+            return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation could not be verified after retrying. Local tracking was released. The original request may still execute in Gemini.'}
+        }
+        if ($conversation -and !$navigationAttempted -and $identity.conversation -cne $conversation -and !(Get-Busy $nodes)) {
+            $edit = Find-Composer $nodes
+            if ($edit -and (Is-Blank $edit)) {
+                $navigationAttempted = $true
+                if (Open-SavedConversation $nodes $conversation) { $timer.Restart() }
             }
         }
+        Start-Sleep -Milliseconds 400
     }
-    if (!(Query-Matches $nodes $prompt)) {
-        # Return a terminal local status so already-running MCP servers also recover.
-        return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation could not be recovered. Local tracking was automatically released; the original request may still execute in Gemini.'}
-    }
-    $identity = Get-Conversation $nodes
     if (Get-Busy $nodes) { return (@{status='running'} + $identity) }
     $response = Get-Response $nodes
     if (!$response) { return (@{status='running'; message='Gemini has not exposed a final response yet.'} + $identity) }
@@ -273,7 +351,7 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
         if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
         $toggleButton = Find-Named $nodes $buttonNames $types::Button
         $edit = Find-Composer $nodes
-        $oldQuery = $nodes | Where-Object { $_.Current.ClassName -match '\bscreen-reader-user-query-label\b' } | Select-Object -First 1
+        $oldQuery = Get-LatestQuery $nodes
         if ($toggleButton -and $edit -and (Is-Blank $edit) -and !$oldQuery) { break }
         $toggleButton = $null
     }
@@ -283,7 +361,7 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
     Start-Sleep -Milliseconds 600
     $nodes = @(Get-Nodes)
     if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
-    if ($nodes | Where-Object { $_.Current.ClassName -match '\bscreen-reader-user-query-label\b' } | Select-Object -First 1) { throw 'The previous Gemini conversation is still selected. No prompt was sent.' }
+    if (Get-LatestQuery $nodes) { throw 'The previous Gemini conversation is still selected. No prompt was sent.' }
     $toggleButton = Find-Named $nodes $buttonNames $types::Button
     if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
         throw 'Could not verify the selected Gemini mode.'
@@ -302,14 +380,25 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
         }
     }
     if (!$send) { throw 'The exact prompt could not be verified in Gemini. A draft may remain visible; no send was attempted.' }
+    $priorUrl = (Get-Conversation $nodes).conversation
     $script:sendAttempted = $true
     Invoke-Control $send
+    $acknowledged = $false
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     for ($i = 0; $i -lt 16; $i++) {
         Start-Sleep -Milliseconds 250
         $nodes = @(Get-Nodes)
         if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Complete the Gemini task onboarding dialog to proceed.'} }
-        if (Query-Matches $nodes $prompt) { return (@{status='running'} + (Get-Conversation $nodes)) }
+        if (Query-Matches $nodes $prompt) {
+            $acknowledged = $true
+            $identity = Get-Conversation $nodes
+            if ($identity.conversation -and $identity.conversation -cne $priorUrl) {
+                return (@{status='running'} + $identity)
+            }
+        }
+        if ($acknowledged -and $timer.Elapsed.TotalSeconds -ge 2) { break }
     }
+    if ($acknowledged) { return @{status='running'} }
     return @{status='submission_unknown'; message='Gemini was instructed to send, but the new query was not yet visible. Check this job before retrying.'}
 }
 
@@ -317,7 +406,10 @@ function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
     $view = Get-JobView $prompt $mode $conversation
     if ($view.status -ne 'running') { return $view }
     $nodes = @(Get-Nodes)
-    if (!(Query-Matches $nodes $prompt)) { return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation is no longer selected. Local tracking was automatically released; the original request may still execute in Gemini.'} }
+    $current = Get-Conversation $nodes
+    if (($view.conversation -and $current.conversation -cne $view.conversation) -or !(Query-Matches $nodes $prompt)) {
+        return @{status='unavailable'; message='The conversation changed during cancellation. Check the job again.'}
+    }
     $stop = Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', '停止任务', 'Stop task') $types::Button
     if (!$stop) { return (@{status='running'; message='The job has no available Gemini stop control.'} + (Get-Conversation $nodes)) }
     if (!$stop.Current.IsEnabled) { return (@{status='cancellation_pending'; message='Gemini stop is disabled while the request is being handled.'} + (Get-Conversation $nodes)) }

@@ -1,6 +1,7 @@
 import importlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -77,6 +78,25 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(self.bridge.active_job())
         self.assertNotIn("prompt", self.bridge.read_job(old["job_id"]))
         self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll"])
+
+    def test_identical_retry_returns_pending_or_just_completed_job(self):
+        with patch.object(self.bridge, "desktop", side_effect=[
+            {"status": "submission_unknown"}, {"status": "running", "conversation": "thread"},
+            {"status": "completed", "answer": "ok"},
+        ]) as api:
+            original = self.bridge.start("task", "same text")
+            pending = self.bridge.start("task", "same text")
+            finished = self.bridge.start("task", "same text")
+        self.assertEqual(pending["job_id"], original["job_id"])
+        self.assertEqual(finished["job_id"], original["job_id"])
+        self.assertEqual(finished["answer"], "ok")
+        self.assertNotIn("conversation", pending)
+        self.assertEqual(api.call_args_list[-1].kwargs["conversation"], "thread")
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll", "poll"])
+
+    def test_worker_matches_complete_query_and_retries_loading_view(self):
+        subprocess.run(["pwsh.exe", "-NoProfile", "-NonInteractive", "-File",
+                        str(ROOT / "tests" / "test_queries.ps1")], check=True, timeout=20)
 
     def test_new_prompt_recovers_a_legacy_session_changed_job(self):
         old_id = "gd-" + "a" * 32

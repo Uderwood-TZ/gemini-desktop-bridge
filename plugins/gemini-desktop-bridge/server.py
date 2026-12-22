@@ -19,7 +19,7 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
 
 
@@ -184,7 +184,8 @@ def start(mode, prompt):
         while active := active_job():
             same_request = active["mode"] == mode and active.get("prompt") == prompt
             active = refresh(active)
-            if same_request and active["status"] == "detached":
+            # A retried call can race with the original answer becoming visible.
+            if same_request and active["status"] in {"running", "completed", "detached", "submission_unknown"}:
                 return public_job(active)
             if active["status"] not in TERMINAL:
                 raise DesktopError(f"Gemini Desktop already has active {active['mode']} job {active['job_id']}. Check it before submitting another prompt.")

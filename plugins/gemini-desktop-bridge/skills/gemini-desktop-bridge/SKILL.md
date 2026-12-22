@@ -14,3 +14,6 @@ If status is `needs_login`, explain that Google may request one-time sign-in. Ca
 If the initial Task disclosure appears, summarize its use of connected applications and potential data sharing with third parties. Call `confirm_task_onboarding` only after the user explicitly accepts that known first-use disclosure. This tool cannot approve task-specific permissions or actions. Report other confirmation requests to the user without switching the desktop or granting new permissions.
 
 Never delegate activities intended to manipulate the user's visible desktop. If a submission is uncertain, inspect its existing job before retrying. Distinguish directly retrieved Gemini results from the assistant's own work.
+
+<!-- Retrieval -->
+For both chat and Task mode, keep polling the same job ID while it is `running` or `submission_unknown`. The worker checks the complete latest prompt and can reopen a saved conversation from Gemini's recent history. Allow loading to finish. Never resubmit a request just because a poll timed out. A `detached` record means local tracking ended and remote execution may continue. Proceed directly with a distinct new request.

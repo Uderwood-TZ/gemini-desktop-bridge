@@ -7,12 +7,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-5B80E6?style=flat-square)](LICENSE)
 ![Windows](https://img.shields.io/badge/Windows-Desktop%20Isolation-0078D4?style=flat-square)
 ![MCP](https://img.shields.io/badge/MCP-Local%20stdio-7545E8?style=flat-square)
-![Release](https://img.shields.io/badge/release-v1.2.3-3AC78E?style=flat-square)
+![Release](https://img.shields.io/badge/release-v1.3.0-3AC78E?style=flat-square)
 [![GitHub stars](https://img.shields.io/github/stars/Uderwood-TZ/gemini-desktop-bridge?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/stargazers)
 
 **Delegate conversations and Gemini Tasks from Codex to the official Gemini Windows application, running on a dedicated, invisible Win32 desktop.**
 
-[Quick Start](#quick-start) · [Features](#what-it-can-do) · [Usage](#use-it-in-codex) · [Tools](#mcp-tools) · [Validation](#validation) · [Download ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.2.3.zip) · [中文](#中文简介)
+[Quick Start](#quick-start) · [Features](#what-it-can-do) · [Usage](#use-it-in-codex) · [Tools](#mcp-tools) · [Validation](#validation) · [Download ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.3.0.zip) · [中文](#中文简介)
 
 </div>
 
@@ -48,7 +48,7 @@ The bridge uses Windows UI Automation inside an isolated desktop. Gemini can rec
 | **Gemini Tasks** | Selects Task mode, submits a request, and returns a job ID for asynchronous polling. |
 | **Desktop isolation** | Creates a dedicated non-input Win32 desktop. Both Gemini and its automation worker run on it. |
 | **Shared sign-in** | Reuses the same app-managed sign-in across independent Codex conversations and MCP processes. |
-| **Job recovery** | Tracks progress, retrieves results, requests cancellation, and automatically releases local tracking when a previous conversation cannot be recovered. |
+| **Job recovery** | Checks the full prompt, retries while a conversation loads and reopens saved conversations from recent history. |
 | **First-use setup** | Starts official Google authorization only on explicit request and gates known Task onboarding on explicit user consent. |
 
 ### In action
@@ -133,9 +133,13 @@ The `chat` command waits for a response for up to 45 seconds by default. A longe
 
 For an explicit account sign-in, use `authorize`. For the exact first-use Task disclosure, use `confirm-task-onboarding <job-id>` only after reviewing and accepting Google's terms. `detach <job-id>` releases local tracking if a remote request cannot be stopped; detached requests may continue in Gemini.
 
-Since v1.2.1, when polling cannot recover the previous Gemini conversation, the job is automatically marked `detached` with reason `session_changed`. A new prompt can proceed without an extra approval. This releases local tracking only, so the original remote request may still run. A matching prompt attempted during recovery returns the detached job rather than silently submitting it twice. Active jobs and actual permission requests retain their existing safeguards. Version 1.2.2 implements the same recovery status in the background worker, so already-running MCP server processes also receive the terminal result on their next call.
+### 🧭 Recovering a conversation
 
-Version 1.2.3 also handles a busy Gemini view left behind after local tracking has been released. When no tracked job is active, the worker opens a new conversation and verifies that its composer is blank before submitting. Unsent drafts and actual confirmation requests remain protected.
+Gemini can shorten the screen-reader label for a long prompt. Version 1.3.0 reads the full text from the latest message bubble, including collapsed paragraphs. When a conversation address is available, the bridge also checks it before returning a response.
+
+Keep the job ID and poll with `get` or `get_job`. The worker retries during page transitions. If Gemini has switched views, it can temporarily expand the sidebar on the isolated desktop and follow the saved conversation link. Recovery requires an idle view with a blank composer and a matching link in recent history.
+
+If verification still fails, the bridge releases local tracking automatically and returns `detached` with reason `session_changed`. The original request may continue in Gemini. A new request can proceed in a fresh conversation. Unsent drafts and permission prompts remain protected.
 
 Set `GEMINI_DESKTOP_PYTHON` to an alternate Python executable if required. `GEMINI_DESKTOP_BRIDGE_STATE_DIR` can override the default local state directory.
 
@@ -194,6 +198,4 @@ These checks do not run Google requests or open desktop windows. Gemini desktop 
 
 Gemini Desktop Bridge 将 Windows 上已安装、已登录的 Gemini 桌面应用接入 Codex。它支持普通对话、任务提交与结果轮询，在独立 Win32 后台桌面运行。日常调用由 Codex 使用 MCP 自动完成，保持用户主桌面的输入窗口不变。首次 Google 登录可能需要一次官方授权；后续新建 Codex 对话共用同一 Gemini 登录状态。详见上方安装步骤与工具说明。
 
-自 v1.2.1 起，已切换且无法恢复的 Gemini 会话会自动解除本地任务跟踪，后续新问题可以直接提交，无需再次确认。原任务仍可能在 Gemini 端继续运行，实际权限确认仍由用户决定。
-
-v1.2.3 进一步支持旧会话仍显示忙碌、但本地已经没有跟踪任务的情况。桥接器会在隔离桌面内新建并核验空白会话，然后继续提交新问题。
+v1.3.0 会读取提问气泡中的完整正文，支持折叠的长问题和多行文本。界面加载时会自动重试。切换会话后，插件可在隔离桌面中展开侧栏，按已保存的会话地址找回近期对话，并核对提问内容。若仍无法核实，插件会自动解除本地跟踪，新问题可直接提交。原请求仍可能在 Gemini 端运行。
