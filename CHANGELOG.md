@@ -2,7 +2,62 @@
 
 Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases) for downloads.
 
+<a name="fixes"></a>
+
+### 按问题查版本 · Fixes by release
+
+| 版本 | 当时的问题或需求 | 这一版做了什么 |
+| --- | --- | --- |
+| [v1.4.1](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.1) | 历史记录过多时新请求拿不到锁，重复等待会占满工作线程，正文里的状态词还可能让轮询停不下来。 | 跳过未变化的已完成记录，重复等待直接返回任务号，区分消息正文和界面提示。 |
+| [v1.4.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.0) | 多个 Codex 窗口抢用一个 Gemini 窗口，后来的请求长时间等待或直接失败。 | 引入跨窗口队列和独立任务号，空白对话超过阈值后自动释放跟踪。 |
+| [v1.3.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.3.0) | 长问题被截断后误报会话已切换，短暂加载也可能让结果丢失。 | 核实完整正文，等待加载，按保存的地址找回近期会话。 |
+| [v1.2.3](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.2.3) | 旧任务已解除跟踪，Gemini 仍显示忙碌，新问题无法发出。 | 验证空白新会话、草稿和模式后再发送。 |
+| [v1.2.2](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.2.2) | 已经打开的 Codex 对话仍在运行旧版服务，无法识别自动恢复。 | 由每次调用都会加载的后台脚本直接返回解除跟踪状态。 |
+| [v1.2.1](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.2.1) | 原会话丢失后，下一次提问仍被旧任务拦住，反复要求确认。 | 自动解除失配跟踪，避免立即重复发送原问题。 |
+| [v1.2.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.2.0) | Codex 缺少在独立桌面调用已登录 Gemini 应用的入口。 | 首次提供 CLI 和 MCP，支持对话、任务、查询、停止与登录复用。 |
+
+Multiple windows share one Gemini view. Polling advances the queue. Releasing tracking does not guarantee remote cancellation.
+
+## v1.4.1 — Quicker queue checks and accurate status detection
+
+**解决的问题**　历史记录过多时新请求拿不到锁，重复等待会占满工作线程，正文里的状态词还可能让轮询停不下来。
+
+**触发场景**　窗口越多，查询越慢。旧版在排队锁内逐份解析历史回答。相同问题虽然复用了任务号，每个调用仍可能单独等待，耗尽同一 MCP 进程的 6 个工作线程。另一个触发条件是回答恰好写着 `Task is running` 或 `Signing in...`，界面识别会把这些正文当成状态提示。
+
+**处理方式**　为终态记录建立仅含任务号、修改时间和大小的本地索引。记录改变时重新检查，索引损坏时从原文件恢复。每个进程只保留一个同步等待，其余调用可以直接取回任务号。查询和取消先判定排队是否过期。状态识别排除提问和回答正文，读取输入时保留 ISO 时间戳的原始字符串。
+
+**验证与复现**　同一台 Windows 机器上，用 2,200 条模拟历史记录并发排队 20 个请求。旧版 9 个成功，11 个等待锁超时。修复后 20 个全部排队，总计约 0.99 秒。另用 4 个独立进程接手写到一半的索引，确认相同请求只入队一次。真实 Gemini 返回 `Task is running` 后，插件正确给出 `completed`。
+
+**适用范围**　计时覆盖本地排队，不包含模型生成。索引不会清除原有的本地任务文件。旧 MCP 进程可能仍保留旧逻辑，新开 Codex 对话后可用 `status` 核对版本。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.4.1/tests)
+
+### Changes
+
+- Reuse a local index of unchanged, completed job files. It records only job IDs, sizes and modification times. Changed records are checked again, and an unreadable index can be rebuilt.
+- Let duplicate chat callers reuse the running job ID without occupying all the MCP threads. Check queue expiry before polling another window or cancelling a waiting request.
+- Distinguish chat text such as `Task is running` and `Signing in...` from app status indicators. Preserve exact ISO timestamp prompts when reading worker requests.
+- Ignore malformed job counters and unexpected job states during discovery. Count only the latest turn's response when checking whether an empty chat has made progress.
+
+**中文**　历史索引不保存问题和答案。重复调用可以直接取得原任务号。排队过期后，查询或取消不会再触发其他窗口的轮询。正文里的状态词不会冒充应用提示，时间戳也会按原文送达。空白对话恢复仍要求多次检查且至少间隔两分钟，任务模式和等待确认的操作不受这条规则影响。
+
+[Compare v1.4.0 → v1.4.1](https://github.com/Uderwood-TZ/gemini-desktop-bridge/compare/v1.4.0...v1.4.1)
+
 ## v1.4.0 — Multiple Codex windows, one Gemini queue
+
+**解决的问题**　多个 Codex 窗口抢用一个 Gemini 窗口，后来的请求长时间等待或直接失败。
+
+**触发场景**　一个窗口发起长对话后，另一窗口会等待同一把桌面锁。即便拿到锁，若原任务还在运行，新请求仍可能被拒绝。同一进程等待长对话时，状态查询也可能排在它后面。
+
+**处理方式**　把短暂的排队操作与耗时的桌面操作分开。不同问题按顺序排队，返回各自的任务号和位置。轮询等待中的任务时，插件先收取前一个任务的结果，再发送排到首位的问题。相同模式、相同内容的在途请求沿用一个任务号。已标记为正在发送的记录在进程重启后先查询，避免再次点击发送。
+
+**验证与复现**　对话先发、任务先发两种顺序都做过双窗口实测。两个窗口分别收到对应答案，队列清空。回归测试还覆盖持锁进程退出、取消等待中的请求、旧回答串入新一轮以及代码块内复制按钮引起的提前完成。
+
+**适用范围**　一个 Gemini 窗口同一时刻只处理一个请求。排队由轮询或新请求推进，等待 10 分钟仍未发出的请求会过期。空白对话连续两分钟至少三次未显示地址或正文时可解除跟踪，任务模式和待确认操作不适用。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.4.0/tests)
+
+### Changes
 
 - Different prompts can wait in a shared FIFO queue. Each window can check its own position and retrieve its own answer. Identical outstanding requests in the same mode reuse one job ID.
 - A busy desktop worker no longer holds up queue admission, cached results or status checks. MCP processes can handle other calls while chat waits.
@@ -16,6 +71,20 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 
 ## v1.3.0 — Full prompts and conversation recovery
 
+**解决的问题**　长问题被截断后误报会话已切换，短暂加载也可能让结果丢失。
+
+**触发场景**　长中文问题、分段文本和折叠消息的屏幕阅读器标签可能只显示开头并带省略号。旧版拿这段预览与完整问题比较，导致界面明明显示正确答案，插件却报告会话已切换。
+
+**处理方式**　优先拼接最后一个提问气泡里的完整文本，兼容段落和空白差异。若有会话地址，再核对地址。页面切换时最多等待约 6 秒，找到已保存的近期会话链接后重新计时。重试恰好遇到答案完成时，返回原任务的答案。
+
+**验证与复现**　可分别提交两个前缀相同、末尾不同的长问题，再切换到其他会话并查询原任务号。该版测试覆盖折叠的多行正文、大小写、末尾差异、加载期间的空页面，以及相同问题在不同会话地址下的错配。
+
+**适用范围**　自动找回依赖已保存的地址和仍可访问的近期会话链接。当前视图须空闲且输入框无草稿。最终无法核实时仍会解除本地跟踪，不能保证找回已删除的记录。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.3.0/tests)
+
+### Changes
+
 - Verify the complete latest question, including collapsed paragraphs and multiline text. A truncated screen-reader preview no longer decides whether a conversation matches.
 - Retry while Gemini loads. When an idle view has an empty composer, reopen a matching saved address from recent conversations and check the prompt again.
 - Reuse the same job when a retry coincides with the original answer becoming available. Add synthetic accessibility tests for long prompts and similar question prefixes.
@@ -26,6 +95,20 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 
 ## v1.2.3 — Start safely after a detached job
 
+**解决的问题**　旧任务已解除跟踪，Gemini 仍显示忙碌，新问题无法发出。
+
+**触发场景**　本地记录已经结束，Gemini 页面却仍显示旧任务的停止按钮。以往只要界面忙碌就拒绝新请求，导致解除跟踪后还是无法继续使用。
+
+**处理方式**　区分本地仍在跟踪的任务与遗留的忙碌页面。允许从遗留页面发起新会话，等待旧提问消失、输入框清空并确认对话或任务模式已选中。发送前再次检查有无确认弹窗和旧提问。
+
+**验证与复现**　可在隔离环境保留一个已解除本地跟踪、界面仍忙碌的测试会话，然后提交不同问题。只有新会话检查通过才能发送。若输入框含草稿，预期保留草稿并停止提交。这一版改动集中在 PowerShell 提交流程。
+
+**适用范围**　仍在跟踪的任务不会被强行切走。无法确认新会话为空时停止发送。旧任务可能继续在 Gemini 端执行。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.2.3/tests)
+
+### Changes
+
 - Allow a new request when an untracked Gemini view still shows generation in progress.
 - Verify a fresh conversation, an empty input and the selected mode before sending. Preserve drafts and leave confirmation dialogs untouched.
 
@@ -34,6 +117,20 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 [Compare v1.2.2 → v1.2.3](https://github.com/Uderwood-TZ/gemini-desktop-bridge/compare/v1.2.2...v1.2.3)
 
 ## v1.2.2 — Recovery for already-open MCP sessions
+
+**解决的问题**　已经打开的 Codex 对话仍在运行旧版服务，无法识别自动恢复。
+
+**触发场景**　更新磁盘上的 Python 代码后，已经启动的 MCP 服务仍可能保留旧逻辑。它收到 `session_changed` 后仍把这条记录视为未结束，于是旧对话继续卡住。
+
+**处理方式**　把关键状态转换也放进每次调用时加载的 PowerShell 脚本。查询或停止时若找不到预期问题，脚本直接返回终态 `detached`，并保留原因 `session_changed`。能够识别终态的旧服务也能继续处理新问题。
+
+**验证与复现**　该版回归测试模拟后台脚本直接返回 `detached`。检查旧任务的原因是否保留，以及下一条不同请求能否正常提交。可对照前一版只在 Python 层处理状态变化的行为。
+
+**适用范围**　只覆盖已经加载新后台脚本的旧进程。它不会替换进程内的全部 Python 代码，也不会替用户取消云端任务。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.2.2/tests)
+
+### Changes
 
 - Return a terminal `detached` state with reason `session_changed` directly from the PowerShell worker when the expected question disappears during polling or cancellation.
 - This lets an already-running MCP process recognize a released job when it loads the updated worker.
@@ -44,6 +141,20 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 
 ## v1.2.1 — Automatic release after a session change
 
+**解决的问题**　原会话丢失后，下一次提问仍被旧任务拦住，反复要求确认。
+
+**触发场景**　Gemini 切换了会话，本地记录仍保留未结束状态。后续提问遇到这条记录时，会反复要求用户决定是否解除跟踪。
+
+**处理方式**　查询或停止返回 `session_changed` 时，记录改为 `detached` 并保留失配原因。提交新问题前也会检查遗留记录。若正在恢复的请求与本次输入一致，直接返回原任务状态，避免立即重复发送。
+
+**验证与复现**　该版新增的测试分别覆盖轮询失配、旧版遗留记录、相同问题重试，以及仍在运行、等待确认或暂时不可用的任务。前两种情况应允许后续不同问题继续，后两种情况不应触发重复发送。
+
+**适用范围**　自动解除只针对会话失配。真实的执行确认仍由用户决定。解除本地跟踪不代表 Gemini 停止了原任务。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.2.1/tests)
+
+### Changes
+
 - Convert `session_changed` to a local `detached` result. A different request can proceed without a tracking-release prompt.
 - Avoid immediately resending the same question during recovery. Releasing tracking does not cancel the original Gemini execution.
 
@@ -52,6 +163,20 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 [Compare v1.2.0 → v1.2.1](https://github.com/Uderwood-TZ/gemini-desktop-bridge/compare/v1.2.0...v1.2.1)
 
 ## v1.2.0 — First public bridge
+
+**最初需求**　Codex 缺少在独立桌面调用已登录 Gemini 应用的入口。
+
+**触发场景**　需要在不同 Codex 对话里复用 Windows 上的 Gemini 登录状态，并且在等待长任务期间继续使用自己的键盘、鼠标和前台窗口。
+
+**处理方式**　首次公开 Windows 命令行、Codex 插件和 MCP 工具。在独立的 Win32 桌面启动应用与无障碍脚本，用普通对话和任务两种模式提交问题，并用任务号查询、请求停止或解除跟踪。
+
+**验证与复现**　首版包含 6 个自动化测试，覆盖插件清单、主桌面拒绝机制、任务记录生命周期、首次任务确认、普通提问不触发登录，以及关闭操作保护主桌面应用。用户也可通过 `status` 检查隔离和登录状态。
+
+**适用范围**　依赖 Windows、Gemini 桌面应用和可用的账号。首次授权或登录失效时仍可能需要用户操作。独立桌面隔离窗口交互，应用仍以当前 Windows 用户身份运行。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.2.0/tests)
+
+### Changes
 
 - Introduce the Windows CLI, Codex marketplace package and local MCP tools for Gemini chat and Task mode.
 - Run Gemini and its accessibility worker on a dedicated Windows desktop. Reuse the app-managed sign-in across Codex sessions.

@@ -27,7 +27,16 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('VERSION = "' + version + '"', (PLUGIN / "server.py").read_text(encoding="utf-8"))
         self.assertIn(f"refs/tags/v{version}.zip", (ROOT / "README.md").read_text(encoding="utf-8"))
         notes = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertTrue(notes.split("\n## ", 1)[1].startswith(f"v{version} — "))
+        overview, *releases = notes.split("\n## ")
+        self.assertTrue(releases[0].startswith(f"v{version} — "))
+        for section in releases:
+            tag = section.split(" ", 1)[0]
+            with self.subTest(release=tag):
+                self.assertIn(f"/releases/tag/{tag})", overview)
+                self.assertTrue("**解决的问题**" in section or "**最初需求**" in section)
+                for field in ("触发场景", "处理方式", "验证与复现", "适用范围"):
+                    self.assertIn(f"**{field}**", section)
+                self.assertIn(f"/tree/{tag}/tests)", section)
         for name in ("mcp.json", ".mcp.json"):
             config = json.loads((PLUGIN / name).read_text(encoding="utf-8"))
             entry = config["mcpServers"]["gemini-desktop-bridge"]
@@ -262,6 +271,121 @@ class BridgeTests(unittest.TestCase):
         with patch.object(self.bridge, "desktop", return_value={"status": "running"}) as api:
             self.assertEqual(self.bridge.start("chat", "real")["status"], "running")
             api.assert_called_once_with("submit", mode="chat", prompt="real")
+
+    def test_unchanged_history_is_not_reparsed_and_index_is_disposable(self):
+        self.state.mkdir()
+        for i in range(160):
+            self.bridge.save_job({"job_id": "gd-" + format(i, "032x"), "status": "completed",
+                                  "mode": "chat", "answer": "private answer"})
+        self.assertIsNone(self.bridge.active_job())
+        with patch.object(self.bridge, "load_record", wraps=self.bridge.load_record) as load:
+            self.assertIsNone(self.bridge.active_job())
+            self.assertEqual(load.call_count, 0)
+        index = self.state / "history-index.json"
+        self.assertNotIn("private answer", index.read_text(encoding="utf-8"))
+        key = "gd-" + "0"*32
+        self.bridge.save_job({"job_id": key, "status": "running", "mode": "chat", "prompt": "new"})
+        self.assertEqual(self.bridge.active_job()["job_id"], key)
+        index.write_text("broken", encoding="utf-8")
+        self.assertEqual(self.bridge.active_job()["job_id"], key)
+
+    def test_expired_queue_read_and_cancel_do_not_touch_active_window(self):
+        with patch.object(self.bridge, "desktop", return_value={"status": "running"}) as api:
+            active = self.bridge.start("chat", "other window")
+            with self.bridge.desktop_lock():
+                first = self.bridge.start("task", "expired")
+                second = self.bridge.start("chat", "also expired")
+            later = time.time_ns() + (self.bridge.QUEUE_TTL + 1) * 10**9
+            with patch.object(self.bridge.time, "time_ns", return_value=later):
+                self.assertEqual(self.bridge.stop_job(second["job_id"]).get("reason"), "queue_expired")
+                self.assertEqual(self.bridge.get_job(first["job_id"])["reason"], "queue_expired")
+            self.assertEqual(api.call_count, 1)
+            self.assertEqual(self.bridge.active_job()["job_id"], active["job_id"])
+
+    def test_multiple_processes_after_incomplete_index_write(self):
+        self.state.mkdir()
+        changed = "gd-" + "a"*32
+        unchanged = "gd-" + "b"*32
+        for key in (changed, unchanged):
+            self.bridge.save_job({"job_id": key, "status": "completed", "mode": "chat", "answer": "ok"})
+        self.assertIsNone(self.bridge.active_job())
+        setup = """
+import sys, pathlib, os
+sys.path.insert(0, sys.argv[1])
+import server as s
+s.STATE = pathlib.Path(sys.argv[2])
+def refuse(*args, **kwargs):
+    raise AssertionError('unexpected desktop operation')
+s.desktop = refuse
+"""
+        crash = setup + """
+with s.queue_lock():
+    s.save_job(dict(job_id=sys.argv[3], status='running', mode='task', prompt='active after crash'))
+    (s.STATE / 'history-index.tmp').write_text('{', encoding='utf-8')
+    print('locked', flush=True)
+    input()
+    os._exit(1)
+"""
+        client = setup + """
+print('ready', flush=True)
+print(s.start('chat','shared')['job_id'], flush=True)
+print(s.start('chat',sys.argv[3])['job_id'], flush=True)
+"""
+        def launch(code, name):
+            p = subprocess.Popen([sys.executable, "-c", code, str(PLUGIN), str(self.state), name],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(p.__exit__, None, None, None)
+            self.addCleanup(lambda: p.kill() if p.poll() is None else None)
+            return p
+        with self.bridge.desktop_lock():
+            holder = launch(crash, changed)
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            clients = [launch(client, f"prompt {i}") for i in range(4)]
+            for child in clients:
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+            holder.communicate("\n", timeout=5)
+            self.assertEqual(holder.returncode, 1)
+            ids = [p.communicate(timeout=10)[0].splitlines() for p in clients]
+            self.assertTrue(all(p.returncode == 0 for p in clients))
+            self.assertEqual(len(set(pair[0] for pair in ids)), 1)
+            self.assertEqual(len(set(pair[1] for pair in ids)), 4)
+            with self.bridge.queue_lock():
+                self.assertEqual(len(self.bridge.waiting_jobs()), 5)
+                self.assertEqual(self.bridge.active_job()["job_id"], changed)
+            index = json.loads((self.state / "history-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(index), {unchanged})
+
+    def test_damaged_counter_and_unrecognized_status_do_not_block_next_request(self):
+        self.state.mkdir()
+        for i, extra in enumerate([{"empty_checks": "three"}, {"empty_since_ns": []},
+                                   {"status": "unknown"}, {"conversation": ["not a URL"]}]):
+            item = {"job_id": "gd-" + str(i)*32, "status": "running", "mode": "chat",
+                    "prompt": "malformed", **extra}
+            self.bridge.save_job(item)
+            with self.assertRaises(self.bridge.InvalidRecord):
+                self.bridge.read_job(item["job_id"])
+        self.assertIsNone(self.bridge.active_job())
+
+    def test_duplicate_waiters_cannot_exhaust_the_mcp_pool(self):
+        # Six simultaneous callers should share one wait for the same in-flight chat.
+        gate, entered = threading.Event(), threading.Event()
+        def sleep(_):
+            entered.set()
+            gate.wait(5)
+        start = {"status": "running", "job_id": "gd-" + "1"*32}
+        done = {**start, "status": "completed", "answer": "done"}
+        with patch.object(self.bridge, "start", return_value=start), \
+                patch.object(self.bridge, "get_job", return_value=done), \
+                patch.object(self.bridge.time, "sleep", side_effect=sleep), ThreadPoolExecutor(6) as pool:
+            first = pool.submit(self.bridge.chat, "same", 10)
+            try:
+                self.assertTrue(entered.wait(2))
+                more = [pool.submit(self.bridge.chat, "same", 10) for _ in range(5)]
+                for future in more:
+                    self.assertEqual(future.result(timeout=1), start)
+            finally:
+                gate.set()
+            self.assertEqual(first.result(timeout=2), done)
 
     def test_transient_failure_retries_poll_only(self):
         with patch.object(self.bridge, "desktop", side_effect=[

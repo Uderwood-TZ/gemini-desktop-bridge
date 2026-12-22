@@ -76,14 +76,49 @@ function Get-Nodes {
     return $root.FindAll($scope, $condition)
 }
 
-function Find-Named($nodes, [string[]]$names, $controlType = $null) {
+function Read-BridgeRequest([string]$json) {
+    # ConvertFrom-Json can silently convert timestamp-shaped prompts to local dates.
+    $document = [System.Text.Json.JsonDocument]::Parse($json)
+    try {
+        $request = @{}
+        foreach ($field in $document.RootElement.EnumerateObject()) {
+            $request[$field.Name] = switch ($field.Value.ValueKind.ToString()) {
+                'String' { $field.Value.GetString() }
+                'True' { $true }
+                'False' { $false }
+                'Null' { $null }
+                default { throw 'Unexpected bridge request field type.' }
+            }
+        }
+        return $request
+    } finally {
+        $document.Dispose()
+    }
+}
+
+function Test-MessageElement($nodes, [int]$index) {
+    # UIA lists descendants contiguously. Check only candidate status labels.
+    for ($i = $index; $i -ge 0; $i--) {
+        $item = $nodes[$i].Current
+        if ($item.AutomationId -like 'model-response-message-content*' -or
+            $item.ClassName -match '\b(user-query-bubble-with-background|query-content|screen-reader-user-query-label)\b') {
+            if ($i -eq $index -or $index -le $i + $nodes[$i].FindAll($scope, $condition).Count) { return $true }
+            if ($item.AutomationId -like 'model-response-message-content*') { break }
+        }
+    }
+    return $false
+}
+
+function Find-Named($nodes, [string[]]$names, $controlType = $null, [switch]$OutsideMessages) {
     # Read each accessible name once, preserving the requested order of controls.
     $matchesByName = @{}
-    foreach ($node in $nodes) {
+    for ($i = 0; $i -lt $nodes.Count; $i++) {
+        $node = $nodes[$i]
         try {
             $item = $node.Current
             $name = $item.Name
             if ($name -notin $names -or ($controlType -and $item.ControlType -ne $controlType)) { continue }
+            if ($OutsideMessages -and (Test-MessageElement $nodes $i)) { continue }
             if ($name -eq $names[0]) { return $node }
             if (!$matchesByName.ContainsKey($name)) { $matchesByName[$name] = $node }
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
@@ -143,7 +178,7 @@ function Invoke-Control($control) {
 }
 
 function Get-Confirmation($nodes) {
-    $onboarding = Find-Named $nodes @('Spark onboarding', '将任务交给 Gemini', 'Delegate tasks to Gemini')
+    $onboarding = Find-Named $nodes @('Spark onboarding', '将任务交给 Gemini', 'Delegate tasks to Gemini') -OutsideMessages
     if ($onboarding) { return $onboarding }
     return Find-Named $nodes @('允许一次', '始终允许', 'Allow once', 'Always allow', '批准此操作', 'Approve action') $types::Button
 }
@@ -153,13 +188,13 @@ function Get-Login($nodes) {
 }
 
 function Get-LoginPending($nodes) {
-    return Find-Named $nodes @('正在登录…', '正在登录...', '请在浏览器中完成登录以继续。', 'Signing in…', 'Signing in...', 'Complete sign-in in your browser to continue.') $types::Text
+    return Find-Named $nodes @('正在登录…', '正在登录...', '请在浏览器中完成登录以继续。', 'Signing in…', 'Signing in...', 'Complete sign-in in your browser to continue.') $types::Text -OutsideMessages
 }
 
 function Get-Busy($nodes) {
     $stop = Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', '停止任务', 'Stop task') $types::Button
     if ($stop) { return $stop }
-    return Find-Named $nodes @('Gemini 正在输入', 'Gemini is typing', '任务正在运行', 'Task is running')
+    return Find-Named $nodes @('Gemini 正在输入', 'Gemini is typing', '任务正在运行', 'Task is running') -OutsideMessages
 }
 
 function Get-LatestQuery($nodes) {
@@ -275,25 +310,29 @@ function Open-SavedConversation($nodes, [string]$url) {
     }
 }
 
-function Get-FinalBody($nodes) {
-    # UIA descendants appear in tree order. Ignore all older turns and copy
-    # buttons inside the response itself (e.g. code snippets).
+function Get-LatestBodyIndex($nodes) {
     $bodyIndex = -1
     for ($i = $nodes.Count - 1; $i -ge 0; $i--) {
         $item = $nodes[$i].Current
         if ($item.ClassName -match '\b(user-query-bubble-with-background|query-content|screen-reader-user-query-label)\b') {
-            if ($bodyIndex -lt 0) { return $null }
-            $body = $nodes[$bodyIndex]
-            $after = $bodyIndex + 1 + $body.FindAll($scope, $condition).Count
-            if ($after -ge $nodes.Count) { return $null }
-            $copy = Find-Named $nodes[$after..($nodes.Count - 1)] @('复制', 'Copy', 'Copy response', '复制回答') $types::Button
-            if ($copy -and $copy.Current.IsEnabled) { return $body }
-            return $null
+            return $bodyIndex
         }
         if ($bodyIndex -lt 0 -and $item.AutomationId -like 'model-response-message-content*') {
             $bodyIndex = $i
         }
     }
+    return -1
+}
+
+function Get-FinalBody($nodes) {
+    # Ignore older turns and copy buttons inside the response (e.g. code snippets).
+    $bodyIndex = Get-LatestBodyIndex $nodes
+    if ($bodyIndex -lt 0) { return $null }
+    $body = $nodes[$bodyIndex]
+    $after = $bodyIndex + 1 + $body.FindAll($scope, $condition).Count
+    if ($after -ge $nodes.Count) { return $null }
+    $copy = Find-Named $nodes[$after..($nodes.Count - 1)] @('复制', 'Copy', 'Copy response', '复制回答') $types::Button
+    if ($copy -and $copy.Current.IsEnabled) { return $body }
     return $null
 }
 
@@ -342,15 +381,10 @@ function Get-JobView([string]$prompt, [string]$mode, [string]$conversation) {
         }
         Start-Sleep -Milliseconds 400
     }
-    if (Get-Busy $nodes) {
-        if ($mode -eq 'chat' -and !$conversation -and !$identity.conversation) {
-            $content = $nodes | Where-Object { $_.Current.AutomationId -like 'model-response-message-content*' } | Select-Object -First 1
-            if (!$content) {
-                return @{status='running'; awaiting_conversation=$true; message='Gemini has not yet exposed a conversation address or response body.'}
-            }
-        }
-        return (@{status='running'} + $identity)
+    if ($mode -eq 'chat' -and !$conversation -and !$identity.conversation -and (Get-LatestBodyIndex $nodes) -lt 0) {
+        return @{status='running'; awaiting_conversation=$true; message='Gemini has not yet exposed a conversation address or response body.'}
     }
+    if (Get-Busy $nodes) { return (@{status='running'} + $identity) }
     $response = Get-Response $nodes
     if (!$response) { return (@{status='running'; message='Gemini has not exposed a final response for this turn yet.'} + $identity) }
     return (@{status='completed'; answer=$response} + $identity)
@@ -486,7 +520,7 @@ function Shutdown-Isolated {
 
 try {
     [GeminiNative]::AssertIsolated()
-    $request = Get-Content -LiteralPath $RequestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $request = Read-BridgeRequest ([IO.File]::ReadAllText($RequestFile))
     if ([GeminiNative]::FindGeminiWindow() -eq [IntPtr]::Zero -and !(Get-Process -Name Gemini -ErrorAction SilentlyContinue)) {
         [IO.File]::WriteAllText($ResultFile, (@{status='needs_start';isolated=$true} | ConvertTo-Json -Compress))
         exit 0

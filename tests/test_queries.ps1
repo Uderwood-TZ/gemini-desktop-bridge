@@ -9,7 +9,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$to
 if ($errors) { throw $errors[0] }
 $functions = @('Get-LatestQuery', 'Normalize-Query', 'Query-Matches', 'Conversation-Url',
                'Find-Named', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
-               'Get-FinalBody', 'Detach-JobView', 'Stop-JobView')
+               'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
+               'Test-MessageElement', 'Get-LatestBodyIndex')
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in $functions) {
         . ([scriptblock]::Create($statement.Extent.Text))
@@ -54,6 +55,27 @@ if (Get-FinalBody $turns) { throw 'A previous answer leaked into a new turn.' }
 if (Get-FinalBody ($turns + @($next, $copy))) { throw 'Code block copy control counted as completion.' }
 if ((Get-FinalBody ($turns + @($next, $copy, $copy))) -ne $next) { throw 'Latest answer was lost.' }
 if (Get-Busy @((New-TestNode $types::Text '' 'Stop response'))) { throw 'Answer text mistaken for stop control.' }
+foreach ($phrase in @('Task is running', 'Gemini 正在输入', 'Signing in...', 'Delegate tasks to Gemini')) {
+    $printed = New-TestNode $types::Text '' $phrase
+    $reply = New-TestNode $types::Group '' '' @($printed)
+    $reply.Current.AutomationId = 'model-response-message-content-test'
+    $tree = @($short, $reply, $printed, $copy)
+    if ((Get-Busy $tree) -or (Get-LoginPending $tree) -or (Get-Confirmation $tree)) {
+        throw "Assistant text was treated as bridge state: $phrase"
+    }
+    $question = New-TestNode $types::Group 'query-content' '' @($printed)
+    $tree = @($question, $printed)
+    if ((Get-Busy $tree) -or (Get-LoginPending $tree) -or (Get-Confirmation $tree)) {
+        throw "User question was treated as bridge state: $phrase"
+    }
+}
+if (!(Get-Busy @((New-TestNode $types::Text '' 'Task is running')))) { throw 'Real busy indicator ignored.' }
+if (!(Get-Confirmation @((New-TestNode $types::Button '' 'Allow once')))) { throw 'Permission control ignored.' }
+if (!(Get-LoginPending @((New-TestNode $types::Text '' 'Signing in...')))) { throw 'Sign-in notice ignored.' }
+if ((Get-LatestBodyIndex $turns) -ne -1) { throw 'Old body counted as progress.' }
+$json = '{"action":"submit","mode":"chat","prompt":"2026-07-13T04:02:03Z"}'
+$request = Read-BridgeRequest $json
+if ($request.prompt -isnot [string] -or $request.prompt -cne '2026-07-13T04:02:03Z') { throw 'ISO timestamp silently changed.' }
 if ((Detach-JobView 'test').status -ne 'detached') { throw 'Local detach failed.' }
 
 # During navigation the first snapshot can be empty, or show the same text under another ID.

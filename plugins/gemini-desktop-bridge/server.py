@@ -21,8 +21,11 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
+JOB_STATES = TERMINAL | {"queued", "submitting", "running", "submission_unknown", "needs_confirmation",
+                         "unavailable", "session_changed", "cancellation_pending", "needs_start"}
+CHAT_WAITER = threading.Lock()
 QUEUE_TTL = 600
 EMPTY_CHAT_TIMEOUT = 120
 
@@ -156,6 +159,9 @@ def load_record(path, job_id, pending=False):
     if (not isinstance(job, dict) or job.get("job_id") != job_id
             or job.get("mode") not in ("chat", "task")
             or not isinstance(job.get("status"), str)
+            or job["status"] not in JOB_STATES
+            or not isinstance(job.get("conversation", ""), str)
+            or any(type(job.get(key, 0)) is not int for key in ("empty_since_ns", "empty_checks"))
             or (job["status"] == "queued") != pending
             or (pending and type(job.get("queued_ns")) is not int)
             or (job["status"] not in TERMINAL and
@@ -186,16 +192,54 @@ def save_job(job):
 
 
 def active_job():
-    for path in STATE.glob("gd-*.json"):
-        if not re.fullmatch(r"gd-[0-9a-f]{32}", path.stem):
-            continue
+    """Skip only unchanged terminal files. The index never holds prompts or replies."""
+    if not STATE.is_dir():
+        return None
+    index = STATE / "history-index.json"
+    try:
+        cached = json.loads(index.read_bytes())
+        if not isinstance(cached, dict):
+            cached = {}
+    except (OSError, ValueError, RecursionError):
+        cached = {}
+    history = {}
+    active = None
+    # Windows supplies size and timestamps with the directory listing.
+    with os.scandir(STATE) as entries:
+        for entry in entries:
+            if not re.fullmatch(r"gd-[0-9a-f]{32}\.json", entry.name):
+                continue
+            key = entry.name[:-5]
+            stat = entry.stat()
+            signature = [stat.st_mtime_ns, stat.st_size]
+            if cached.get(key) != signature:
+                try:
+                    job = load_record(Path(entry.path), key)
+                except InvalidRecord:
+                    continue
+                if job["status"] not in TERMINAL:
+                    if active is None:
+                        active = job
+                    continue
+            history[key] = signature
+    if history != cached:
+        # An index write failure affects only the cost of the next scan.
         try:
-            job = load_record(path, path.stem)
-        except InvalidRecord:
-            continue
-        if job["status"] not in TERMINAL:
-            return job
-    return None
+            temp = index.with_suffix(".tmp")
+            temp.write_text(json.dumps(history, separators=(",", ":")), encoding="utf-8")
+            os.replace(temp, index)
+        except OSError:
+            pass
+    return active
+
+
+def expire_waiting(job):
+    if job["status"] == "queued" and time.time_ns() - job["queued_ns"] >= QUEUE_TTL * 10**9:
+        job.update(status="failed", reason="queue_expired",
+                   message="Queue wait expired before submission. No prompt was sent.")
+        job.pop("prompt")
+        save_job(job)
+    return job
 
 
 def waiting_jobs():
@@ -212,12 +256,7 @@ def waiting_jobs():
             job = load_record(path, key, pending=True)
         except InvalidRecord:
             continue
-        if time.time_ns() - job["queued_ns"] >= QUEUE_TTL * 10**9:
-            job.update(status="failed", reason="queue_expired",
-                       message="Queue wait expired before submission. No prompt was sent.")
-            job.pop("prompt")
-            save_job(job)
-        else:
+        if expire_waiting(job)["status"] == "queued":
             waiting.append(job)
     return sorted(waiting, key=lambda item: (item["queued_ns"], item["job_id"]))
 
@@ -315,7 +354,7 @@ def start(mode, prompt):
 def advance(job_id):
     """Under desktop_lock, refresh at most one running job and submit at most one."""
     with queue_lock():
-        target = read_job(job_id)
+        target = expire_waiting(read_job(job_id))
         active = active_job() if target["status"] == "queued" else target
     if active:
         # Also recovers 'submitting' after a process exit by polling, never replaying.
@@ -326,7 +365,9 @@ def advance(job_id):
         waiting = waiting_jobs()
         if not waiting or active_job() or read_job(job_id)["status"] != "queued":
             return
-        job = waiting[0]
+        job = expire_waiting(waiting[0])
+        if job["status"] != "queued":
+            return
         job["status"] = "submitting"
         save_job(job)
     try:
@@ -344,7 +385,7 @@ def advance(job_id):
 
 def get_job(job_id):
     with queue_lock():
-        job = read_job(job_id)
+        job = expire_waiting(read_job(job_id))
         if job["status"] in TERMINAL:
             return public_job(job)
     try:
@@ -357,7 +398,7 @@ def get_job(job_id):
 
 def release_waiting(job_id, status):
     with queue_lock():
-        job = read_job(job_id)
+        job = expire_waiting(read_job(job_id))
         if job["status"] in TERMINAL:
             return public_job(job)
         if job["status"] == "queued":
@@ -465,12 +506,19 @@ def chat(prompt, timeout_seconds=45):
         raise DesktopError("timeout_seconds must be between 0 and 240.")
     deadline = time.monotonic() + timeout_seconds
     job = start("chat", prompt)
-    while job["status"] in ("running", "submission_unknown", "unavailable") and time.monotonic() < deadline:
-        time.sleep(min(3, max(0, deadline - time.monotonic())))
-        if time.monotonic() >= deadline:
-            break
-        job = get_job(job["job_id"])
-    return job
+    # A single isolated view has only one active chat. Duplicate calls can use
+    # its ID immediately instead of filling every MCP thread with sleeping polls.
+    if not timeout_seconds or not CHAT_WAITER.acquire(blocking=False):
+        return job
+    try:
+        while job["status"] in ("running", "submission_unknown", "unavailable") and time.monotonic() < deadline:
+            time.sleep(min(3, max(0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                break
+            job = get_job(job["job_id"])
+        return job
+    finally:
+        CHAT_WAITER.release()
 
 
 PROMPT = {"type": "string", "minLength": 1}
