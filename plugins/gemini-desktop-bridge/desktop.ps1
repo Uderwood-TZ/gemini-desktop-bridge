@@ -157,7 +157,9 @@ function Get-LoginPending($nodes) {
 }
 
 function Get-Busy($nodes) {
-    return Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', 'Gemini 正在输入', 'Gemini is typing', '停止任务', 'Stop task', '任务正在运行', 'Task is running')
+    $stop = Find-Named $nodes @('停止回答', 'Stop response', 'Stop generating', '停止任务', 'Stop task') $types::Button
+    if ($stop) { return $stop }
+    return Find-Named $nodes @('Gemini 正在输入', 'Gemini is typing', '任务正在运行', 'Task is running')
 }
 
 function Get-LatestQuery($nodes) {
@@ -165,6 +167,7 @@ function Get-LatestQuery($nodes) {
     $label = $null
     for ($i = $nodes.Count - 1; $i -ge 0; $i--) {
         $node = $nodes[$i]
+        if ($label -and $node.Current.AutomationId -like 'model-response-message-content*') { break }
         $class = $node.Current.ClassName
         if ($class -match '\bscreen-reader-user-query-label\b') {
             if ($label) { break }
@@ -272,10 +275,31 @@ function Open-SavedConversation($nodes, [string]$url) {
     }
 }
 
+function Get-FinalBody($nodes) {
+    # UIA descendants appear in tree order. Ignore all older turns and copy
+    # buttons inside the response itself (e.g. code snippets).
+    $bodyIndex = -1
+    for ($i = $nodes.Count - 1; $i -ge 0; $i--) {
+        $item = $nodes[$i].Current
+        if ($item.ClassName -match '\b(user-query-bubble-with-background|query-content|screen-reader-user-query-label)\b') {
+            if ($bodyIndex -lt 0) { return $null }
+            $body = $nodes[$bodyIndex]
+            $after = $bodyIndex + 1 + $body.FindAll($scope, $condition).Count
+            if ($after -ge $nodes.Count) { return $null }
+            $copy = Find-Named $nodes[$after..($nodes.Count - 1)] @('复制', 'Copy', 'Copy response', '复制回答') $types::Button
+            if ($copy -and $copy.Current.IsEnabled) { return $body }
+            return $null
+        }
+        if ($bodyIndex -lt 0 -and $item.AutomationId -like 'model-response-message-content*') {
+            $bodyIndex = $i
+        }
+    }
+    return $null
+}
+
 function Get-Response($nodes) {
-    $bodies = @($nodes | Where-Object { $_.Current.AutomationId -like 'model-response-message-content*' })
-    if (!$bodies.Count) { return '' }
-    $body = $bodies[-1]
+    $body = Get-FinalBody $nodes
+    if (!$body) { return '' }
     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
     $parent = $body
     while ($parent -and $parent.Current.ControlType -ne $types::Document) { $parent = $walker.GetParent($parent) }
@@ -318,11 +342,17 @@ function Get-JobView([string]$prompt, [string]$mode, [string]$conversation) {
         }
         Start-Sleep -Milliseconds 400
     }
-    if (Get-Busy $nodes) { return (@{status='running'} + $identity) }
+    if (Get-Busy $nodes) {
+        if ($mode -eq 'chat' -and !$conversation -and !$identity.conversation) {
+            $content = $nodes | Where-Object { $_.Current.AutomationId -like 'model-response-message-content*' } | Select-Object -First 1
+            if (!$content) {
+                return @{status='running'; awaiting_conversation=$true; message='Gemini has not yet exposed a conversation address or response body.'}
+            }
+        }
+        return (@{status='running'} + $identity)
+    }
     $response = Get-Response $nodes
-    if (!$response) { return (@{status='running'; message='Gemini has not exposed a final response yet.'} + $identity) }
-    $copy = Find-Named $nodes @('复制', 'Copy', 'Copy response', '复制回答') $types::Button
-    if (!$copy) { return (@{status='running'; message='Gemini has exposed text but its response completion control is not ready.'} + $identity) }
+    if (!$response) { return (@{status='running'; message='Gemini has not exposed a final response for this turn yet.'} + $identity) }
     return (@{status='completed'; answer=$response} + $identity)
 }
 
@@ -417,29 +447,17 @@ function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 250
         $nodes = @(Get-Nodes)
-        if ((Query-Matches $nodes $prompt) -and !(Get-Busy $nodes)) {
-            return (@{status='cancelled'; message='The Gemini stop control was invoked and generation is no longer active.'} + (Get-Conversation $nodes))
+        $identity = Get-Conversation $nodes
+        if ($current.conversation -and $identity.conversation -cne $current.conversation) { continue }
+        if ((Query-Matches $nodes $prompt) -and !(Get-Busy $nodes) -and !(Get-Confirmation $nodes)) {
+            return (@{status='cancelled'; message='The Gemini stop control was invoked and generation is no longer active.'} + $identity)
         }
     }
     return @{status='cancellation_pending'; message='The stop control was invoked. Gemini has not confirmed that it stopped yet.'}
 }
 
 function Detach-JobView([string]$prompt) {
-    $nodes = @(Get-Nodes)
-    if (Query-Matches $nodes $prompt) {
-        $edit = Find-Composer $nodes
-        if ($edit -and !(Is-Blank $edit)) { throw 'A draft is present. Clear or finish it before detaching this job.' }
-        $newChat = Find-Named $nodes $newNames $types::Hyperlink
-        Invoke-Control $newChat
-        for ($i = 0; $i -lt 20; $i++) {
-            Start-Sleep -Milliseconds 250
-            $nodes = @(Get-Nodes)
-            if (!(Query-Matches $nodes $prompt)) {
-                return @{status='detached'; message='Local tracking was released. Gemini may still retain or execute the original request.'}
-            }
-        }
-        throw 'Could not leave the selected Gemini conversation; local tracking was retained.'
-    }
+    # Older MCP processes still request this action. Never navigate another window.
     return @{status='detached'; message='Local tracking was released. Gemini may still retain or execute the original request.'}
 }
 

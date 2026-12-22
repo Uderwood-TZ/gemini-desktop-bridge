@@ -1,6 +1,7 @@
 """CLI and MCP tools for the signed-in Windows Gemini desktop application."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import msvcrt
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -19,11 +21,21 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
+QUEUE_TTL = 600
+EMPTY_CHAT_TIMEOUT = 120
 
 
 class DesktopError(RuntimeError):
+    pass
+
+
+class DesktopBusy(DesktopError):
+    pass
+
+
+class InvalidRecord(DesktopError):
     pass
 
 
@@ -58,8 +70,11 @@ def worker(desk, action, arguments):
             raise DesktopError("The isolated Gemini worker timed out; the main desktop was never accessed.") from None
         if not result_file.exists():
             raise DesktopError(f"The isolated Gemini worker did not return a result (exit {exit_code}).")
-        reply = json.loads(result_file.read_text(encoding="utf-8"))
-        if not isinstance(reply, dict) or "status" not in reply:
+        try:
+            reply = json.loads(result_file.read_text(encoding="utf-8"))
+        except ValueError:
+            raise DesktopError("The isolated Gemini worker returned incomplete data.") from None
+        if not isinstance(reply, dict) or not isinstance(reply.get("status"), str):
             raise DesktopError("The isolated Gemini worker returned an invalid result.")
         return reply
     finally:
@@ -92,13 +107,11 @@ def desktop(action, **arguments):
 
 
 @contextmanager
-def desktop_lock():
+def file_lock(name, timeout):
     STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "desktop.lock").open("a+b") as lock:
-        if lock.seek(0, 2) == 0:
-            lock.write(b"\0")
-            lock.flush()
-        deadline = time.monotonic() + 30
+    with (STATE / name).open("a+b") as lock:
+        # Windows byte-range locks can extend beyond EOF. Never race initializing it.
+        deadline = time.monotonic() + timeout
         while True:
             lock.seek(0)
             try:
@@ -106,13 +119,22 @@ def desktop_lock():
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise DesktopError("Another Gemini desktop operation is still in progress.") from None
-                time.sleep(0.15)
+                    raise DesktopBusy("Another Gemini desktop operation is still in progress.") from None
+                time.sleep(0.05)
         try:
             yield
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def desktop_lock(timeout=30):
+    return file_lock("desktop.lock", timeout)
+
+
+def queue_lock():
+    # Never acquire the desktop lock while holding this short-lived metadata lock.
+    return file_lock("queue.lock", 5)
 
 
 def job_file(job_id):
@@ -121,30 +143,103 @@ def job_file(job_id):
     return STATE / (job_id + ".json")
 
 
+def pending_file(job_id):
+    # Older bridge processes only look for gd-*.json. They must not poll unsent jobs.
+    return job_file(job_id).with_name("pending-" + job_id + ".json")
+
+
+def load_record(path, job_id, pending=False):
+    try:
+        job = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError):
+        job = None
+    if (not isinstance(job, dict) or job.get("job_id") != job_id
+            or job.get("mode") not in ("chat", "task")
+            or not isinstance(job.get("status"), str)
+            or (job["status"] == "queued") != pending
+            or (pending and type(job.get("queued_ns")) is not int)
+            or (job["status"] not in TERMINAL and
+                (not isinstance(job.get("prompt"), str) or not job["prompt"].strip()))):
+        raise InvalidRecord("Invalid local Gemini job record. The original file was preserved.")
+    return job
+
+
 def read_job(job_id):
     path = job_file(job_id)
-    if not path.exists():
-        raise DesktopError("Gemini Desktop job ID not found.")
-    return json.loads(path.read_text(encoding="utf-8"))
+    if path.exists():
+        return load_record(path, job_id)
+    pending = pending_file(job_id)
+    if pending.exists():
+        return load_record(pending, job_id, pending=True)
+    raise DesktopError("Gemini Desktop job ID not found.")
 
 
 def save_job(job):
-    path = job_file(job["job_id"])
+    waiting = pending_file(job["job_id"])
+    path = waiting if job["status"] == "queued" else job_file(job["job_id"])
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     os.replace(temp, path)
+    if path != waiting:
+        # Commit the real record first. Even after a crash it always wins on restart.
+        waiting.unlink(missing_ok=True)
 
 
 def active_job():
     for path in STATE.glob("gd-*.json"):
-        job = json.loads(path.read_text(encoding="utf-8"))
+        if not re.fullmatch(r"gd-[0-9a-f]{32}", path.stem):
+            continue
+        try:
+            job = load_record(path, path.stem)
+        except InvalidRecord:
+            continue
         if job["status"] not in TERMINAL:
             return job
     return None
 
 
+def waiting_jobs():
+    """Call under queue_lock. An abandoned, unsent request cannot run hours later."""
+    waiting = []
+    for path in STATE.glob("pending-gd-*.json"):
+        key = path.stem.removeprefix("pending-")
+        if not re.fullmatch(r"gd-[0-9a-f]{32}", key):
+            continue
+        if job_file(key).exists():
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            job = load_record(path, key, pending=True)
+        except InvalidRecord:
+            continue
+        if time.time_ns() - job["queued_ns"] >= QUEUE_TTL * 10**9:
+            job.update(status="failed", reason="queue_expired",
+                       message="Queue wait expired before submission. No prompt was sent.")
+            job.pop("prompt")
+            save_job(job)
+        else:
+            waiting.append(job)
+    return sorted(waiting, key=lambda item: (item["queued_ns"], item["job_id"]))
+
+
 def public_job(job):
-    return {key: value for key, value in job.items() if key not in {"prompt", "conversation"}}
+    return {key: job[key] for key in ("job_id", "status", "mode", "reason", "answer", "message") if key in job}
+
+
+def snapshot(job_id):
+    """Report only the caller's job. Never expose the answer or title of the blocker."""
+    with queue_lock():
+        waiting = waiting_jobs()
+        job = public_job(read_job(job_id))
+        if job["status"] == "queued":
+            job["queue_position"] = [j["job_id"] for j in waiting].index(job_id) + 1
+            active = active_job()
+            if active:
+                job["waiting_for"] = active["status"]
+            job["message"] = "Waiting for Gemini. Poll this job ID with get_job in a few seconds. Do not resubmit."
+        elif job["status"] == "submitting":
+            job["message"] = "Submission in progress. Poll this job ID with get_job. Do not resubmit."
+        return job
 
 
 def release_changed_session(observed):
@@ -154,20 +249,41 @@ def release_changed_session(observed):
     return observed
 
 
+def check_chat_progress(job, observed):
+    """Only an empty chat shell can time out. Never infer that Google stopped it."""
+    empty = observed.pop("awaiting_conversation", False)
+    if (not empty or job["mode"] != "chat" or job.get("conversation") or observed.get("conversation")
+            or observed["status"] != "running" or job.get("saw_progress")):
+        job.pop("empty_since_ns", None)
+        job.pop("empty_checks", None)
+        if observed["status"] == "running" and not empty:
+            job["saw_progress"] = True
+        return observed
+    now = time.time_ns()
+    since = job.setdefault("empty_since_ns", now)
+    job["empty_checks"] = job.get("empty_checks", 0) + 1
+    if job["empty_checks"] >= 3 and now - since >= EMPTY_CHAT_TIMEOUT * 10**9:
+        return {"status": "detached", "reason": "no_conversation",
+                "message": "No chat address or response body appeared for two minutes. Tracking released. Gemini may still process the original request. Do not resend it automatically."}
+    return observed
+
+
 def refresh(job):
     if job["status"] in TERMINAL:
         return job
     try:
         observed = desktop("poll", prompt=job["prompt"], mode=job["mode"], conversation=job.get("conversation", ""))
-    except (DesktopError, subprocess.SubprocessError, OSError) as error:
+    except (RuntimeError, subprocess.SubprocessError, OSError) as error:
         observed = {"status": "unavailable", "message": str(error)}
     if observed["status"] == "error":
         observed["status"] = "unavailable"
+    observed = check_chat_progress(job, observed)
     job.pop("message", None)
     job.update(release_changed_session(observed))
     if job["status"] in TERMINAL:
         job.pop("prompt", None)
-    save_job(job)
+    with queue_lock():
+        save_job(job)
     return job
 
 
@@ -180,37 +296,80 @@ def start(mode, prompt):
         raise DesktopError("The prompt contains malformed Unicode characters.") from None
     if mode not in ("chat", "task"):
         raise DesktopError("Choose chat or task mode.")
-    with desktop_lock():
-        while active := active_job():
-            same_request = active["mode"] == mode and active.get("prompt") == prompt
-            active = refresh(active)
-            # A retried call can race with the original answer becoming visible.
-            if same_request and active["status"] in {"running", "completed", "detached", "submission_unknown"}:
-                return public_job(active)
-            if active["status"] not in TERMINAL:
-                raise DesktopError(f"Gemini Desktop already has active {active['mode']} job {active['job_id']}. Check it before submitting another prompt.")
-        job = {"job_id": "gd-" + uuid.uuid4().hex, "mode": mode,
-               "status": "submitting", "prompt": prompt}
+    prompt = prompt.replace("\r\n", "\n").replace("\r", "\n")
+    with queue_lock():
+        waiting = waiting_jobs()
+        active = active_job()
+        for item in [active, *waiting]:
+            if item and item["mode"] == mode and item["prompt"] == prompt:
+                job_id = item["job_id"]
+                break
+        else:
+            job_id = "gd-" + uuid.uuid4().hex
+            stamp = max(time.time_ns(), waiting[-1]["queued_ns"] + 1 if waiting else 0)
+            save_job({"job_id": job_id, "mode": mode, "prompt": prompt,
+                      "status": "queued", "queued_ns": stamp})
+    return get_job(job_id)
+
+
+def advance(job_id):
+    """Under desktop_lock, refresh at most one running job and submit at most one."""
+    with queue_lock():
+        target = read_job(job_id)
+        active = active_job() if target["status"] == "queued" else target
+    if active:
+        # Also recovers 'submitting' after a process exit by polling, never replaying.
+        active = refresh(active)
+        if active["job_id"] == job_id or active["status"] not in TERMINAL:
+            return
+    with queue_lock():
+        waiting = waiting_jobs()
+        if not waiting or active_job() or read_job(job_id)["status"] != "queued":
+            return
+        job = waiting[0]
+        job["status"] = "submitting"
         save_job(job)
-        try:
-            result = desktop("submit", mode=mode, prompt=prompt)
-        except (DesktopError, subprocess.SubprocessError, OSError) as error:
-            result = {"status": "submission_unknown", "message": str(error)}
-        if result["status"] == "error":
-            result["status"] = "failed"
-        job.update(result)
-        if job["status"] in TERMINAL:
-            job.pop("prompt", None)
+    try:
+        result = desktop("submit", mode=job["mode"], prompt=job["prompt"])
+    except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+        result = {"status": "submission_unknown", "message": str(error)}
+    if result["status"] == "error":
+        result["status"] = "failed"
+    job.update(result)
+    if job["status"] in TERMINAL:
+        job.pop("prompt", None)
+    with queue_lock():
         save_job(job)
-        return public_job(job)
 
 
 def get_job(job_id):
-    with desktop_lock():
-        return public_job(refresh(read_job(job_id)))
+    with queue_lock():
+        job = read_job(job_id)
+        if job["status"] in TERMINAL:
+            return public_job(job)
+    try:
+        with desktop_lock(timeout=0):
+            advance(job_id)
+    except DesktopBusy:
+        pass
+    return snapshot(job_id)
+
+
+def release_waiting(job_id, status):
+    with queue_lock():
+        job = read_job(job_id)
+        if job["status"] in TERMINAL:
+            return public_job(job)
+        if job["status"] == "queued":
+            job.update(status=status, message="Removed from the local queue. No prompt was sent.")
+            job.pop("prompt")
+            save_job(job)
+            return public_job(job)
 
 
 def stop_job(job_id):
+    if result := release_waiting(job_id, "cancelled"):
+        return result
     with desktop_lock():
         job = read_job(job_id)
         if job["status"] in TERMINAL:
@@ -221,19 +380,19 @@ def stop_job(job_id):
         job.update(release_changed_session(result))
         if job["status"] in TERMINAL:
             job.pop("prompt", None)
-        save_job(job)
+        with queue_lock():
+            save_job(job)
         return public_job(job)
 
 
 def detach_job(job_id):
-    with desktop_lock():
+    if result := release_waiting(job_id, "detached"):
+        return result
+    with desktop_lock(), queue_lock():
         job = read_job(job_id)
         if job["status"] in TERMINAL:
             return public_job(job)
-        result = desktop("detach", prompt=job["prompt"])
-        if result["status"] != "detached":
-            raise DesktopError(result.get("message", "Could not release local job tracking."))
-        job.update(result)
+        job.update(status="detached", message="Local tracking released. The original Gemini request may still execute.")
         job.pop("prompt", None)
         save_job(job)
         return public_job(job)
@@ -250,16 +409,23 @@ def confirm_task_onboarding(job_id):
             raise DesktopError(result.get("message", "The exact task onboarding dialog was not confirmed."))
         job.pop("message", None)
         job.update(result)
-        save_job(job)
+        with queue_lock():
+            save_job(job)
         return public_job(job)
 
 
 def status():
-    with desktop_lock():
-        result = desktop("status")
+    try:
+        with desktop_lock(timeout=0):
+            result = desktop("status")
+    except DesktopBusy:
+        result = {"status": "busy", "busy": True, "message": "Another call is using Gemini. You can enqueue work or poll by ID."}
+    result["version"] = VERSION
+    with queue_lock():
+        result["queue_length"] = len(waiting_jobs())
         active = active_job()
         if active:
-            result["active_job"] = public_job(active)
+            result["active_job"] = {key: active[key] for key in ("job_id", "mode", "status")}
         return result
 
 
@@ -271,8 +437,9 @@ def authorize():
 def shutdown(force=False):
     """Close an idle isolated app explicitly; never close the user's ordinary app."""
     with desktop_lock():
-        if active_job():
-            raise DesktopError("Finish or release the current job before shutting down Gemini.")
+        with queue_lock():
+            if active_job() or waiting_jobs():
+                raise DesktopError("Finish or release all outstanding jobs before shutting down Gemini.")
         if gemini_windows("Default"):
             raise DesktopError("Gemini is open on the ordinary desktop; refusing to close it.")
         windows = gemini_windows(DESKTOP_NAME)
@@ -294,12 +461,14 @@ def shutdown(force=False):
 
 
 def chat(prompt, timeout_seconds=45):
-    if not isinstance(timeout_seconds, int) or not 0 <= timeout_seconds <= 240:
+    if type(timeout_seconds) is not int or not 0 <= timeout_seconds <= 240:
         raise DesktopError("timeout_seconds must be between 0 and 240.")
-    job = start("chat", prompt)
     deadline = time.monotonic() + timeout_seconds
-    while job["status"] in ("running", "submission_unknown") and time.monotonic() < deadline:
+    job = start("chat", prompt)
+    while job["status"] in ("running", "submission_unknown", "unavailable") and time.monotonic() < deadline:
         time.sleep(min(3, max(0, deadline - time.monotonic())))
+        if time.monotonic() >= deadline:
+            break
         job = get_job(job["job_id"])
     return job
 
@@ -311,13 +480,13 @@ TOOLS = [
      "annotations": {"readOnlyHint": True}},
     {"name": "authorize", "description": "Start the official Gemini Google sign-in in the default browser. This is the only operation permitted to open a login browser; invoke only when the user explicitly authorizes this one-time browser action.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "chat", "description": "Ask the real local Gemini Desktop in normal chat mode and return its answer or an active job ID. Automatically releases tracking if the previous conversation cannot be recovered.",
+    {"name": "chat", "description": "Ask Gemini Desktop in chat mode. If queued or still running, poll get_job with the returned ID. Do not resubmit.",
      "inputSchema": {"type": "object", "properties": {"prompt": PROMPT,
          "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 240, "default": 45}},
          "required": ["prompt"], "additionalProperties": False}},
-    {"name": "start_task", "description": "Submit an actual Gemini Desktop task in Task mode; return a job ID for polling. Automatically releases tracking if the previous conversation cannot be recovered.",
+    {"name": "start_task", "description": "Submit a Gemini Desktop Task. Keep polling the returned job ID even when queued. Do not resubmit.",
      "inputSchema": {"type": "object", "properties": {"prompt": PROMPT}, "required": ["prompt"], "additionalProperties": False}},
-    {"name": "get_job", "description": "Check a job and retrieve its actual completed answer. A conversation that cannot be recovered is automatically detached locally; no approval is needed for that recovery.",
+    {"name": "get_job", "description": "Poll the returned job ID every few seconds. Polling queued jobs advances the queue in order. An unrecoverable conversation is detached locally without approval.",
      "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": False}},
     {"name": "stop_job", "description": "Stop the matching Gemini Desktop job only when the user requests cancellation.",
      "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": False}},
@@ -365,7 +534,7 @@ def respond(request):
     elif method == "tools/call":
         try:
             result = call_tool(params["name"], params.get("arguments", {}))
-        except (DesktopError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        except (RuntimeError, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as error:
             result = {"status": "error", "message": str(error)}
         response["result"] = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
                               "isError": result.get("status") in {"error", "failed"}}
@@ -377,14 +546,31 @@ def respond(request):
 def serve():
     sys.stdin.reconfigure(encoding="utf-8", errors="strict")
     sys.stdout.reconfigure(encoding="utf-8", errors="strict")
-    for line in sys.stdin:
+    output = threading.Lock()
+
+    def dispatch(request):
         try:
-            request = json.loads(line)
-        except ValueError:
-            continue
-        reply = respond(request)
+            reply = respond(request)
+        except Exception:
+            reply = {"jsonrpc": "2.0", "id": request.get("id"),
+                     "error": {"code": -32603, "message": "Gemini bridge request failed."}}
         if reply is not None:
-            print(json.dumps(reply, ensure_ascii=True), flush=True)
+            with output:
+                print(json.dumps(reply, ensure_ascii=True), flush=True)
+
+    # A long chat wait must not block pings, status or polling from another window.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for line in sys.stdin:
+            try:
+                request = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(request, dict) or "id" not in request:
+                continue
+            if request.get("method") == "tools/call":
+                pool.submit(dispatch, request)
+            else:
+                dispatch(request)
 
 
 def main():
@@ -427,7 +613,7 @@ def main():
         else:
             prompt = args.prompt if args.prompt is not None else args.prompt_file.read_text(encoding="utf-8-sig")
             result = chat(prompt, args.timeout) if args.command == "chat" else start("task", prompt)
-    except (DesktopError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = {"status": "error", "message": str(error)}
     print(json.dumps(result, ensure_ascii=False))
     if result.get("status") in {"error", "failed"}:

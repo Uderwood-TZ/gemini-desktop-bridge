@@ -8,7 +8,8 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
 $functions = @('Get-LatestQuery', 'Normalize-Query', 'Query-Matches', 'Conversation-Url',
-               'Find-Named', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView')
+               'Find-Named', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
+               'Get-FinalBody', 'Detach-JobView', 'Stop-JobView')
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in $functions) {
         . ([scriptblock]::Create($statement.Extent.Text))
@@ -16,7 +17,7 @@ foreach ($statement in $ast.EndBlock.Statements) {
 }
 
 function New-TestNode($type, $class, $name, $children = @()) {
-    $node = [pscustomobject]@{ Current = @{ControlType=$type; ClassName=$class; Name=$name}; Children=$children }
+    $node = [pscustomobject]@{ Current = @{ControlType=$type; ClassName=$class; Name=$name; IsEnabled=$true}; Children=$children }
     $node | Add-Member -MemberType ScriptMethod -Name FindAll -Value { return $this.Children }
     return $node
 }
@@ -43,6 +44,18 @@ if ((Conversation-Url 'https://gemini.google.com/u/1/app/abc_42?x=1') -cne 'http
 }
 if (Conversation-Url 'https://example.org/app/abc_42') { throw 'Unexpected conversation host.' }
 
+$copy = New-TestNode $types::Button '' 'Copy'
+$old = New-TestNode $types::Group '' ''
+$old.Current.AutomationId = 'model-response-message-content-1'
+$next = New-TestNode $types::Group '' '' @($copy)
+$next.Current.AutomationId = 'model-response-message-content-2'
+$turns = @($bubble, $label, $old, $copy, $short)
+if (Get-FinalBody $turns) { throw 'A previous answer leaked into a new turn.' }
+if (Get-FinalBody ($turns + @($next, $copy))) { throw 'Code block copy control counted as completion.' }
+if ((Get-FinalBody ($turns + @($next, $copy, $copy))) -ne $next) { throw 'Latest answer was lost.' }
+if (Get-Busy @((New-TestNode $types::Text '' 'Stop response'))) { throw 'Answer text mistaken for stop control.' }
+if ((Detach-JobView 'test').status -ne 'detached') { throw 'Local detach failed.' }
+
 # During navigation the first snapshot can be empty, or show the same text under another ID.
 $script:reads = 0
 $url = 'https://gemini.google.com/app/test'
@@ -63,3 +76,8 @@ $view = Get-JobView $prompt 'chat' $url
 if ($view.status -ne 'running' -or $view.conversation -cne $url -or $script:reads -ne 3) {
     throw 'Navigation retry failed.'
 }
+
+function Get-JobView { return @{status='running';conversation=$url} }
+function Get-Conversation { return @{conversation='https://gemini.google.com/app/other'} }
+function Invoke-Control { throw 'Stop invoked on an unrelated conversation.' }
+if ((Stop-JobView $prompt 'chat' $url).status -ne 'unavailable') { throw 'Unsafe cancellation.' }

@@ -1,9 +1,12 @@
 import importlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +23,11 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(marketplace["plugins"][0]["source"]["path"], "./plugins/gemini-desktop-bridge")
         self.assertEqual(plugin["name"], legacy["name"])
         self.assertEqual(plugin["version"], legacy["version"])
+        version = plugin["version"]
+        self.assertIn('VERSION = "' + version + '"', (PLUGIN / "server.py").read_text(encoding="utf-8"))
+        self.assertIn(f"refs/tags/v{version}.zip", (ROOT / "README.md").read_text(encoding="utf-8"))
+        notes = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertTrue(notes.split("\n## ", 1)[1].startswith(f"v{version} — "))
         for name in ("mcp.json", ".mcp.json"):
             config = json.loads((PLUGIN / name).read_text(encoding="utf-8"))
             entry = config["mcpServers"]["gemini-desktop-bridge"]
@@ -126,17 +134,202 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(new["status"], "running")
         self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll", "submit"])
 
-    def test_active_job_or_confirmation_still_blocks_new_prompt(self):
+    def test_active_job_or_confirmation_queues_without_sending(self):
         for observed in ("running", "needs_confirmation", "unavailable"):
             with self.subTest(status=observed):
                 with patch.object(self.bridge, "desktop", side_effect=[{"status": "running"}, {"status": observed}]) as api:
                     old = self.bridge.start("task", "old task")
-                    with self.assertRaises(self.bridge.DesktopError):
-                        self.bridge.start("chat", "new question")
+                    new = self.bridge.start("chat", "new question")
+                    self.assertEqual(new["status"], "queued")
+                    self.assertEqual(new["waiting_for"], observed)
+                    self.assertNotEqual(new["job_id"], old["job_id"])
+                    self.assertEqual(self.bridge.stop_job(new["job_id"])["status"], "cancelled")
                 self.assertEqual([call.args[0] for call in api.call_args_list], ["submit", "poll"])
                 job = self.bridge.read_job(old["job_id"])
                 job["status"] = "detached"
                 self.bridge.save_job(job)
+
+    def test_windows_share_fifo_without_sharing_answers(self):
+        calls = []
+
+        def desktop(action, **args):
+            calls.append((action, args["prompt"]))
+            if action == "submit":
+                return {"status": "running", "title": "private title"}
+            return {"status": "completed", "answer": args["prompt"] + " reply"}
+
+        with patch.object(self.bridge, "desktop", side_effect=desktop):
+            with self.bridge.desktop_lock():
+                first = self.bridge.start("chat", "first")
+                second = self.bridge.start("task", "second")
+                third = self.bridge.start("chat", "third")
+                self.assertEqual([j["queue_position"] for j in [first, second, third]], [1, 2, 3])
+                self.assertEqual(self.bridge.status()["queue_length"], 3)
+                self.assertFalse(calls)
+            for _ in range(2):
+                queued = self.bridge.get_job(third["job_id"])
+                self.assertEqual(queued["status"], "queued")
+                self.assertNotIn("answer", queued)
+                self.assertNotIn("title", queued)
+            self.assertEqual(self.bridge.get_job(third["job_id"])["status"], "running")
+            for job, expected in ((first, "first"), (second, "second"), (third, "third")):
+                self.assertEqual(self.bridge.get_job(job["job_id"])["answer"], expected + " reply")
+        self.assertEqual([p for a, p in calls if a == "submit"], ["first", "second", "third"])
+
+    def test_slow_submission_does_not_block_another_window(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_submit(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(8))
+            return {"status": "running"}
+
+        with patch.object(self.bridge, "desktop", side_effect=slow_submit) as api, ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.bridge.start, "chat", "alpha\r\nbeta")
+            try:
+                self.assertTrue(entered.wait(3))
+                duplicate = pool.submit(self.bridge.start, "chat", "alpha\nbeta").result(timeout=2)
+                self.assertEqual(duplicate["status"], "submitting")
+                other = pool.submit(self.bridge.chat, "different", 180).result(timeout=2)
+                self.assertEqual(other["status"], "queued")
+                self.assertEqual(self.bridge.status()["status"], "busy")
+                self.assertEqual(self.bridge.get_job(other["job_id"])["queue_position"], 1)
+                self.assertEqual(self.bridge.detach_job(other["job_id"])["status"], "detached")
+                self.assertNotIn("prompt", self.bridge.read_job(other["job_id"]))
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=3)["job_id"], duplicate["job_id"])
+            self.bridge.detach_job(duplicate["job_id"])
+            self.assertEqual(api.call_count, 1)
+
+    def test_cross_process_lock_owner_exit_and_duplicate_queued_requests(self):
+        # A separate Windows process dies while holding the real desktop.lock.
+        code = ("import sys, pathlib, os; sys.path.insert(0, sys.argv[1]); import server; "
+                "server.STATE=pathlib.Path(sys.argv[2]); lock=server.desktop_lock(); lock.__enter__(); "
+                "print('ready',flush=True); input(); os._exit(0)")
+        child = subprocess.Popen([sys.executable, "-c", code, str(PLUGIN), str(self.state)],
+                                 stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True)
+        with child, patch.object(self.bridge, "desktop", return_value={"status": "running"}) as api:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                with ThreadPoolExecutor(6) as pool:
+                    results = list(pool.map(lambda _: self.bridge.start("task", "one"), range(6)))
+                self.assertEqual(len({j["job_id"] for j in results}), 1)
+                self.assertTrue(all(j["status"] == "queued" for j in results))
+                api.assert_not_called()
+            finally:
+                child.communicate("\n", timeout=5)
+            self.assertEqual(self.bridge.get_job(results[0]["job_id"])["status"], "running")
+            api.assert_called_once_with("submit", mode="task", prompt="one")
+
+    def test_cached_answer_while_busy_and_expired_queue_never_sends(self):
+        with patch.object(self.bridge, "desktop", return_value={"status": "completed", "answer": "ok"}) as api:
+            old = self.bridge.start("chat", "first")
+            with self.bridge.desktop_lock():
+                new = self.bridge.start("task", "second")
+                self.assertEqual(self.bridge.get_job(old["job_id"])["answer"], "ok")
+            later = time.time_ns() + (self.bridge.QUEUE_TTL + 1) * 10**9
+            with patch.object(self.bridge.time, "time_ns", return_value=later):
+                expired = self.bridge.get_job(new["job_id"])
+            self.assertEqual(expired["reason"], "queue_expired")
+            self.assertNotIn("prompt", self.bridge.read_job(new["job_id"]))
+            self.assertEqual(api.call_count, 1)
+
+    def test_interrupted_promotion_never_resends(self):
+        with self.bridge.desktop_lock():
+            new = self.bridge.start("task", "once")
+        key = new["job_id"]
+        pending = self.bridge.pending_file(key)
+        job = self.bridge.read_job(key)
+        job["status"] = "submitting"
+        self.bridge.job_file(key).write_text(json.dumps(job), encoding="utf-8")
+        with patch.object(self.bridge, "desktop", return_value={"status": "completed", "answer": "ok"}) as api:
+            self.assertEqual(self.bridge.get_job(key)["status"], "completed")
+            self.assertFalse(pending.exists())
+            self.assertEqual([c.args[0] for c in api.call_args_list], ["poll"])
+
+    def test_invalid_history_cannot_block_or_redirect_new_jobs(self):
+        self.state.mkdir()
+        for i, data in enumerate(("", "[]", '{"status":"running"}',
+                                  json.dumps({"job_id": "gd-" + "f"*32, "mode": "task",
+                                              "status": "running", "prompt": "wrong"}))):
+            key = "gd-" + str(i)*32
+            self.bridge.job_file(key).write_text(data, encoding="utf-8")
+            with self.assertRaises(self.bridge.InvalidRecord):
+                self.bridge.get_job(key)
+            self.assertEqual(self.bridge.job_file(key).read_text(encoding="utf-8"), data)
+        with patch.object(self.bridge, "desktop", return_value={"status": "running"}) as api:
+            self.assertEqual(self.bridge.start("chat", "real")["status"], "running")
+            api.assert_called_once_with("submit", mode="chat", prompt="real")
+
+    def test_transient_failure_retries_poll_only(self):
+        with patch.object(self.bridge, "desktop", side_effect=[
+                {"status": "running"}, OSError("temporary"), {"status": "completed", "answer": "ok"}
+        ]) as api, patch.object(self.bridge.time, "sleep"):
+            self.assertEqual(self.bridge.chat("once", 5)["answer"], "ok")
+            self.assertEqual([c.args[0] for c in api.call_args_list], ["submit", "poll", "poll"])
+
+    def test_stalled_chat_releases_queue_without_replay(self):
+        def stuck(action, **arguments):
+            if action == "submit":
+                return {"status": "running"}
+            return {"status": "running", "awaiting_conversation": True}
+
+        with patch.object(self.bridge, "desktop", side_effect=stuck) as api:
+            old = self.bridge.start("chat", "stalled")
+            self.bridge.get_job(old["job_id"])
+            queued = self.bridge.start("task", "next")
+            self.assertEqual(queued["status"], "queued")
+            later = time.time_ns() + 121 * 10**9
+            with patch.object(self.bridge.time, "time_ns", return_value=later):
+                self.assertEqual(self.bridge.get_job(queued["job_id"])["status"], "running")
+            result = self.bridge.get_job(old["job_id"])
+            self.assertEqual((result["status"], result["reason"]), ("detached", "no_conversation"))
+            self.assertEqual([c.kwargs["prompt"] for c in api.call_args_list if c.args[0] == "submit"],
+                             ["stalled", "next"])
+
+    def test_empty_chat_watchdog_protects_progress_tasks_and_confirmation(self):
+        for fields in ({"mode": "task"}, {"conversation": "saved"}, {"saw_progress": True}, {}):
+            job = {"mode": "chat", "empty_since_ns": 1, "empty_checks": 10, **fields}
+            state = "running" if fields else "needs_confirmation"
+            observed = {"status": state, "awaiting_conversation": True}
+            self.assertEqual(self.bridge.check_chat_progress(job, observed)["status"], state)
+        job = {"mode": "chat", "empty_since_ns": 1, "empty_checks": 1}
+        self.assertEqual(self.bridge.check_chat_progress(job, {
+            "status": "running", "awaiting_conversation": True})["status"], "running")
+        self.bridge.check_chat_progress(job, {"status": "unavailable"})
+        self.assertNotIn("empty_since_ns", job)
+
+    def test_stdio_ping_and_status_are_available_during_chat(self):
+        # Run the actual JSON-RPC loop with a slow worker, without launching Gemini.
+        code = """
+import sys, pathlib, time
+sys.path.insert(0, sys.argv[1])
+import server
+server.STATE = pathlib.Path(sys.argv[2])
+def slow(action, **kwargs):
+    (server.STATE / 'entered').touch()
+    time.sleep(1.5)
+    return {'status':'running'}
+server.desktop = slow
+server.serve()
+"""
+        child = subprocess.Popen([sys.executable, "-c", code, str(PLUGIN), str(self.state)],
+                                 stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True)
+        with child:
+            child.stdin.write(json.dumps({"id": 1, "method": "tools/call", "params": {
+                "name": "chat", "arguments": {"prompt": "sample", "timeout_seconds": 0}}}) + "\n")
+            child.stdin.flush()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (self.state / "entered").exists():
+                time.sleep(0.02)
+            messages = [{"id": 2, "method": "ping"},
+                        {"id": 3, "method": "tools/call", "params": {"name": "status"}}]
+            output, _ = child.communicate("".join(json.dumps(m) + "\n" for m in messages), timeout=8)
+        replies = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [2, 3, 1])
+        self.assertEqual(json.loads(replies[1]["result"]["content"][0]["text"])["status"], "busy")
 
     def test_login_is_not_triggered_by_prompt(self):
         with patch.object(self.bridge, "desktop", return_value={"status": "error", "message": "Google sign-in required"}) as api:
