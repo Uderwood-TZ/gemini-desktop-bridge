@@ -1,6 +1,6 @@
 {
   "name": "gemini-desktop-bridge",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "Use the signed-in Gemini for Windows app from Codex on a dedicated Windows desktop.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",

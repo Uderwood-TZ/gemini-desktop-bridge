@@ -8,6 +8,7 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 
 | 版本 | 当时的问题或需求 | 这一版做了什么 |
 | --- | --- | --- |
+| [v1.4.4](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.4) | Codex 无法选择 Gemini 的模型模式及推理预设；不同模型的同文请求可能被错误去重。 | 实时读取模式菜单、发送前核验选择、识别订阅提示，并将模型选择纳入队列去重。 |
 | [v1.4.3](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.3) | 重复提问时如果发送中断，旧答案可能被当成新答案，停止操作也可能指向旧会话。 | 记录发送前的会话，排除旧地址，停止前先确认目标。 |
 | [v1.4.2](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.2) | 后台异常回包可能导致重复发送或空答案，断开客户端后仍在轮询。 | 核验状态、答案和会话，保留原任务号，停止已断开客户端的等待。 |
 | [v1.4.1](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.1) | 历史记录过多时新请求拿不到锁，重复等待会占满工作线程，正文里的状态词还可能让轮询停不下来。 | 跳过未变化的已完成记录，重复等待直接返回任务号，区分消息正文和界面提示。 |
@@ -19,6 +20,27 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 | [v1.2.0](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.2.0) | Codex 缺少在独立桌面调用已登录 Gemini 应用的入口。 | 首次提供 CLI 和 MCP，支持对话、任务、查询、停止与登录复用。 |
 
 Multiple windows share one Gemini view. Polling advances the queue. Releasing tracking does not guarantee remote cancellation.
+
+## v1.4.4 — Live model modes and verified reasoning presets
+
+**解决的问题**：Codex 以前只能选择普通对话或 Task，无法指定 Gemini 客户端实际的模型模式；选项即使可点击，也可能需要账号升级。
+
+**触发场景**：用户指定 Helium、Neon、Carbon 等模式，或者希望使用更深入的分析模式；多个对话提交相同问题但选择不同模型。
+
+**处理方式**
+
+- 新增 `list_models`，读取隔离桌面中实际可见的模型模式、选中状态和推理预设。
+- 普通对话和 Task 的提交接口支持 `model` 与 `reasoning_effort`，选择的是 Gemini 客户端的组合模式。模型选择和别名冲突时明确报错。
+- 在发送前选择并核验模式，输入提示后再次核验。实际选中的模式作为任务结果字段返回。
+- 识别选择模式后出现的升级提示，只关闭由本次操作打开的订阅提示，保留账号权限。无法使用的选项不会静默替换。
+- 同文请求按模型选择区分，避免不同选项错误共用任务号；旧记录仍兼容。
+- 新会话的对话/Task 切换控件可能暂时拒绝 UIA Toggle。加入有界重试和当前状态复核；如果仍无法切换，发送前明确失败。
+
+**验证与复现**：通过隔离桌面读取实际模型菜单，使用模拟测试验证队列、模式映射、冲突拒绝和返回值。订阅权限取决于真实客户端。
+
+**适用范围**：当前 Windows Gemini 桌面客户端可见的模型模式。组合推理预设不等同于独立的推理预算。
+
+[查看该版测试](https://github.com/Uderwood-TZ/gemini-desktop-bridge/tree/v1.4.4/tests)
 
 ## v1.4.3 — Keep repeated questions tied to their own conversations
 

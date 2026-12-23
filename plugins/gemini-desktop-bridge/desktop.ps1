@@ -404,7 +404,97 @@ function Save-SendCheckpoint([string]$jobId, [string]$previous) {
     } finally { $stream.Dispose() }
 }
 
-function Submit-Prompt([string]$prompt, [string]$mode) {
+function Get-ModelId([string]$label) {
+    if ($label -match '(?i)\bCarbon\b|碳') { return 'carbon' }
+    if ($label -match '(?i)\bNeon\b|氖') { return 'neon' }
+    if ($label -match '(?i)\bHelium\b|氦') { return 'helium' }
+    if ($label -match '(?i)\bAuto\b|自动') { return 'auto' }
+    return $null
+}
+
+function Find-ModelSelector($nodes) {
+    foreach ($node in $nodes) {
+        try {
+            $item = $node.Current
+            if ($item.ControlType -eq $types::Button -and
+                $item.ClassName -match '\binput-area-switch\b' -and
+                $item.Name -match '模式选择器|mode selector|model selector') { return $node }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+    return $null
+}
+
+function Read-ModelMenu($nodes) {
+    for ($i=0; $i -lt $nodes.Count; $i++) {
+        try {
+            $node=$nodes[$i]; $item=$node.Current
+            if ($item.ControlType -ne $types::RadioButton -or $item.IsOffscreen -or (Test-MessageElement $nodes $i)) { continue }
+            $id=Get-ModelId $item.Name
+            if ($id) {
+                $selected=$node.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+                @{id=$id;label=$item.Name;enabled=$item.IsEnabled;selected=$selected;control=$node}
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+}
+
+function Get-ModelOptions([string]$requestedModel) {
+    $selector=Find-ModelSelector @(Get-Nodes)
+    if (!$selector -or !$selector.Current.IsEnabled) { throw 'The Gemini model selector is unavailable in this view.' }
+    $current=Get-ModelId $selector.Current.Name
+    $pattern=$selector.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $openedHere=$pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed
+    try {
+        [GeminiNative]::AssertIsolated()
+        if ($openedHere) { $pattern.Expand() }
+        $entries=@()
+        for($i=0;$i -lt 12 -and !$entries.Count;$i++){
+            Start-Sleep -Milliseconds 150
+            $entries=@(Read-ModelMenu @(Get-Nodes))
+        }
+        if (!$entries.Count) { throw 'No supported Gemini model modes were discovered.' }
+        if ($requestedModel) {
+            $matches=@($entries|Where-Object { $_.id -eq $requestedModel -and $_.enabled })
+            if ($matches.Count -ne 1) { throw "Requested Gemini model mode '$requestedModel' is unavailable. No prompt was sent." }
+            if ($current -ne $requestedModel) { Invoke-Control $matches[0].control }
+            for($i=0;$i -lt 16;$i++){
+                Start-Sleep -Milliseconds 150
+                $nodes=@(Get-Nodes)
+                $selector=Find-ModelSelector $nodes
+                if ($selector -and (Get-ModelId $selector.Current.Name) -eq $requestedModel) {
+                    return @{status='ready';selected_model=$requestedModel}
+                }
+                # A clickable radio can still be subscription-gated. Dismiss
+                # only the upgrade prompt opened by this model selection.
+                if (!(Find-Composer $nodes)) {
+                    $upgrade=Find-Named $nodes @('升级','Upgrade') $types::Button
+                    $later=Find-Named $nodes @('以后再说','Maybe later','Not now') $types::Button
+                    if ($upgrade -and $later) {
+                        Invoke-Control $later
+                        throw "Gemini model mode '$requestedModel' requires an account upgrade. No prompt was sent."
+                    }
+                }
+            }
+            throw "Gemini did not confirm the requested model mode '$requestedModel'. No prompt was sent."
+        }
+        return @{status='ready';selected_model=$current;models=@($entries|ForEach-Object{
+            @{id=$_.id;label=$_.label;enabled=$_.enabled;selected=$_.selected}
+        })}
+    } finally {
+        if ($openedHere) {
+            try {
+                [GeminiNative]::AssertIsolated()
+                $fresh=Find-ModelSelector @(Get-Nodes)
+                if ($fresh) {
+                    $menu=$fresh.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+                    if ($menu.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $menu.Collapse() }
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        }
+    }
+}
+
+function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel) {
     $nodes = @(Get-Nodes)
     if (Get-Login $nodes) { throw 'The isolated Gemini installation requires Google account sign-in.' }
     if (Get-LoginPending $nodes) { throw 'The isolated Gemini installation is waiting for its Google authorization callback.' }
@@ -435,8 +525,36 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
         $toggleButton = $null
     }
     if (!$toggleButton) { throw "A fresh Gemini $mode conversation could not be verified. No prompt was sent." }
-    $toggle = $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-    if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+    # Fresh views may expose the mode control before its toggle is usable.
+    # Re-read its state after each attempt. Never toggle an already-selected mode.
+    $modeVerified=$false
+    for($i=0;$i -lt 4;$i++){
+        $nodes=@(Get-Nodes)
+        if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
+        $toggleButton=Find-Named $nodes $buttonNames $types::Button
+        if ($toggleButton -and $toggleButton.Current.IsEnabled) {
+            try {
+                $toggle=$toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+                if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
+                    $modeVerified=$true
+                    break
+                }
+                [GeminiNative]::AssertIsolated()
+                $toggle.Toggle()
+            } catch [System.Management.Automation.MethodInvocationException] {
+                # A Chromium/UIA control can temporarily reject Toggle().
+                # The next iteration inspects the actual state before retrying.
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if (!$modeVerified) {
+        $nodes=@(Get-Nodes)
+        $toggleButton=Find-Named $nodes $buttonNames $types::Button
+        if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+            throw "Could not switch Gemini to the requested $mode mode. No prompt was sent."
+        }
+    }
     Start-Sleep -Milliseconds 600
     $nodes = @(Get-Nodes)
     if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
@@ -444,6 +562,18 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
     $toggleButton = Find-Named $nodes $buttonNames $types::Button
     if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
         throw 'Could not verify the selected Gemini mode.'
+    }
+    $selection=@{}
+    if ($requestedModel) {
+        $chosen=Get-ModelOptions $requestedModel
+        $selection.selected_model=$chosen.selected_model
+        $nodes=@(Get-Nodes)
+    } else {
+        $selector=Find-ModelSelector $nodes
+        if ($selector) {
+            $selected=Get-ModelId $selector.Current.Name
+            if ($selected) { $selection.selected_model=$selected }
+        }
     }
     $edit = Find-Composer $nodes
     if (!$edit -or !(Is-Blank $edit)) { throw 'The new Gemini input is missing or contains a draft.' }
@@ -462,6 +592,12 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
     if ((Get-Confirmation $nodes) -or (Get-LatestQuery $nodes)) {
         throw 'Gemini changed views while preparing the message. No send was attempted.'
     }
+    if ($requestedModel) {
+        $selector=Find-ModelSelector $nodes
+        if (!$selector -or (Get-ModelId $selector.Current.Name) -ne $requestedModel) {
+            throw 'Gemini model mode changed before sending. No prompt was sent.'
+        }
+    }
     $priorUrl = (Get-Conversation $nodes).conversation
     if ($priorUrl -and $priorUrl -ceq $previousUrl) {
         throw 'The previous conversation is still active. No send was attempted.'
@@ -474,18 +610,18 @@ function Submit-Prompt([string]$prompt, [string]$mode) {
     for ($i = 0; $i -lt 16; $i++) {
         Start-Sleep -Milliseconds 250
         $nodes = @(Get-Nodes)
-        if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Complete the Gemini task onboarding dialog to proceed.'} }
+        if (Get-Confirmation $nodes) { return (@{status='needs_confirmation'; message='Complete the Gemini task onboarding dialog to proceed.'} + $selection) }
         if (Query-Matches $nodes $prompt) {
             $acknowledged = $true
             $identity = Get-Conversation $nodes
             if ($identity.conversation -and $identity.conversation -cne $priorUrl -and $identity.conversation -cne $previousUrl) {
-                return (@{status='running'} + $identity)
+                return (@{status='running'} + $identity + $selection)
             }
         }
         if ($acknowledged -and $timer.Elapsed.TotalSeconds -ge 2) { break }
     }
-    if ($acknowledged) { return @{status='running'} }
-    return @{status='submission_unknown'; message='Gemini was instructed to send, but the new query was not yet visible. Check this job before retrying.'}
+    if ($acknowledged) { return (@{status='running'} + $selection) }
+    return (@{status='submission_unknown'; message='Gemini was instructed to send, but the new query was not yet visible. Check this job before retrying.'} + $selection)
 }
 
 function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
@@ -564,7 +700,8 @@ try {
                 $result=@{status='authorization_started';message='Gemini has started its official Google sign-in. Complete any account or consent prompt in Chrome, then check status.';isolated=$true}
             }
         }
-        'submit' { $result = Submit-Prompt $request.prompt $request.mode }
+        'list_models' { $result = Get-ModelOptions '' }
+        'submit' { $result = Submit-Prompt $request.prompt $request.mode $request.model }
         'poll' { $result = Get-JobView $request.prompt $request.mode $request.conversation }
         'stop' { $result = Stop-JobView $request.prompt $request.mode $request.conversation }
         'detach' { $result = Detach-JobView $request.prompt }

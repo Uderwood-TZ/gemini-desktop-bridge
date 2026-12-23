@@ -7,12 +7,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-5B80E6?style=flat-square)](LICENSE)
 ![Windows](https://img.shields.io/badge/Windows-Desktop%20Isolation-0078D4?style=flat-square)
 ![MCP](https://img.shields.io/badge/MCP-Local%20stdio-7545E8?style=flat-square)
-[![Release](https://img.shields.io/badge/release-v1.4.3-3AC78E?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases)
+[![Release](https://img.shields.io/badge/release-v1.4.4-3AC78E?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases)
 [![GitHub stars](https://img.shields.io/github/stars/Uderwood-TZ/gemini-desktop-bridge?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/stargazers)
 
 **Delegate conversations and Gemini Tasks from Codex to the official Gemini Windows application, running on a dedicated, invisible Win32 desktop.**
 
-[Quick Start](#quick-start) · [Features](#what-it-can-do) · [Usage](#use-it-in-codex) · [Tools](#mcp-tools) · [Validation](#validation) · [Fixes by release](CHANGELOG.md#fixes) · [Download ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.4.3.zip) · [中文](#中文简介)
+[Quick Start](#quick-start) · [Features](#what-it-can-do) · [Usage](#use-it-in-codex) · [Tools](#mcp-tools) · [Validation](#validation) · [Fixes by release](CHANGELOG.md#fixes) · [Download ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.4.4.zip) · [中文](#中文简介)
 
 </div>
 
@@ -45,6 +45,7 @@ The bridge uses Windows UI Automation inside an isolated desktop. Gemini can rec
 | --- | --- |
 | **Codex integration** | Installs as `@Gemini Desktop Bridge` through a local or GitHub-backed Codex marketplace. |
 | **Gemini chat** | Sends a verified prompt in normal chat mode and retrieves the real response from the app. |
+| **Model mode selection** | Reads the isolated Gemini model selector and verifies an explicit mode before sending the prompt. |
 | **Gemini Tasks** | Selects Task mode, submits a request, and returns a job ID for asynchronous polling. |
 | **Desktop isolation** | Creates a dedicated non-input Win32 desktop. Both Gemini and its automation worker run on it. |
 | **Shared sign-in** | Reuses the same app-managed sign-in across independent Codex conversations and MCP processes. |
@@ -145,7 +146,7 @@ Keep each window's job ID. If the bridge returns `queued`, check `queue_position
 | `failed` with `queue_expired` | The request spent 10 minutes waiting to be sent. The bridge discards its unsent prompt when it next checks the queue. |
 | `detached` with `no_conversation` | At least three checks spanning two minutes saw a chat with no address or response body. Tracking ended. The remote request may continue. |
 
-Use `stop` on a queued job to remove it before submission. Updating an existing installation? Start a fresh Codex conversation and check that `status` reports `version` **1.4.3**. Already-running MCP processes can retain older Python code.
+Use `stop` on a queued job to remove it before submission. Updating an existing installation? Start a fresh Codex conversation and check that `status` reports `version` **1.4.4**. Already-running MCP processes can retain older Python code.
 
 After an interrupted send, the same question can still be visible in an earlier conversation. The bridge records the preceding address just before sending and checks new addresses against local job history. Keep polling your own ID while the address is being verified. If Gemini still supplies an unverified result on at least three checks spanning 15 seconds, the bridge releases local tracking without resending. A stop request requires a verified address.
 
@@ -172,6 +173,7 @@ Set `GEMINI_DESKTOP_PYTHON` to an alternate Python executable if required. `GEMI
 | `status` | Check the bridge version, queue length and active job. Returns `busy` if another worker is accessing Gemini. |
 | `chat` | Send a normal conversation prompt and optionally await its answer. |
 | `start_task` | Submit a prompt in Gemini Task mode. |
+| `list_models` | Read the live visible model modes and their reasoning presets from the isolated desktop. |
 | `get_job` | Poll a job and retrieve its actual result, or automatically release local tracking if its conversation cannot be recovered. |
 | `stop_job` | Request cancellation of the matching job. |
 | `detach_job` | Release local tracking with explicit user intent. |
@@ -181,6 +183,19 @@ Set `GEMINI_DESKTOP_PYTHON` to an alternate Python executable if required. `GEMI
 All prompt submission and job polling use Windows accessibility controls. Account sign-in and permissions are managed by Gemini itself. The bridge handles no browser cookies, OAuth tokens, or Google passwords.
 
 <a name="validation"></a>
+
+### Choose a model mode
+
+Gemini Desktop's model picker exposes combined presets rather than an independent reasoning budget. The bridge supports the actual Auto, Helium, Neon and Carbon picker entries when visible. Their availability depends on the installed app and the account.
+
+| Model mode | Reasoning preset alias |
+| --- | --- |
+| `auto` | `auto` |
+| `helium` | `everyday` / `low` |
+| `neon` | `deep` / `high` |
+| `carbon` | `complex` / `max` |
+
+The aliases are bridge convenience names for Gemini's combined modes; they do not represent a numeric token budget. Query `list_models` first, then pass `model` or `reasoning_effort` to `chat` or `start_task`. The worker checks the requested mode immediately before sending and returns the confirmed selected model. A visible mode can still require a subscription when selected. The bridge reports that failure and dismisses only the upgrade prompt opened by its selection. It does not upgrade the account or substitute another model. Task-mode selections require the picker to be present in the Task view.
 
 ## ✅ Validation
 
@@ -218,7 +233,7 @@ These checks do not run Google requests or open desktop windows. Gemini desktop 
 
 Gemini Desktop Bridge 将 Windows 上已安装、已登录的 Gemini 桌面应用接入 Codex。它支持普通对话、任务提交与结果轮询，在独立 Win32 后台桌面运行。日常调用由 Codex 使用 MCP 自动完成，保持用户主桌面的输入窗口不变。首次 Google 登录可能需要一次官方授权；后续新建 Codex 对话共用同一 Gemini 登录状态。详见上方安装步骤与工具说明。
 
-**v1.4.3 会在发送中断后核验新会话，防止同一个问题串到上一次的答案。** 不同问题各有任务号，共用一个 Gemini 窗口按顺序处理。看到 `queued` 后继续用原任务号查询，轮询会推进队列。相同模式、相同内容的在途请求共用任务号。排队超过 10 分钟仍未发出的请求会过期。已打开的旧对话可能仍使用旧进程，可在新对话中调用 `status` 查看版本。
+**v1.4.4 支持实时模型模式查询和显式选择。** 可选择 Auto、Helium、Neon、Carbon 等当前客户端可见的模式，发送前会核验实际选中项。部分模式可能需要订阅，桥接会报告此问题。不同问题各有任务号，共用一个 Gemini 窗口按顺序处理。看到 `queued` 后继续用原任务号查询，轮询会推进队列。相同对话模式、相同模型选择和相同内容的在途请求共用任务号。排队超过 10 分钟仍未发出的请求会过期。已打开的旧对话可能仍使用旧进程，可在新对话中调用 `status` 查看版本。
 
 如果返回状态异常或只有“完成”标记却没有答案，请继续查原任务号。关闭 Codex 窗口会结束本次等待，已经排队或提交的任务仍可能继续执行。
 

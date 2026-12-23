@@ -22,7 +22,11 @@ from isolation import DESKTOP_NAME, IsolatedDesktop, gemini_windows, input_deskt
 PLUGIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("GEMINI_DESKTOP_BRIDGE_STATE_DIR",
                             str(Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopBridge" / "state")))
-VERSION = "1.4.3"
+VERSION = "1.4.4"
+MODEL_PRESETS = {"auto": "auto", "helium": "everyday", "neon": "deep", "carbon": "complex"}
+MODEL_ALIASES = {"自动": "auto", "氦": "helium", "氖": "neon", "碳": "carbon"}
+EFFORT_PRESETS = {"auto": "auto", "everyday": "helium", "deep": "neon", "complex": "carbon",
+                  "low": "helium", "high": "neon", "max": "carbon"}
 TERMINAL = {"completed", "failed", "cancelled", "detached"}
 JOB_STATES = TERMINAL | {"queued", "submitting", "running", "submission_unknown", "needs_confirmation",
                          "unavailable", "session_changed", "cancellation_pending", "needs_start"}
@@ -176,6 +180,8 @@ def load_record(path, job_id, pending=False):
             or job.get("mode") not in ("chat", "task")
             or not isinstance(job.get("status"), str)
             or job["status"] not in JOB_STATES
+            or job.get("requested_model") not in (None, *MODEL_PRESETS)
+            or job.get("selected_model") not in (None, *MODEL_PRESETS)
             or not isinstance(job.get("conversation", ""), str)
             or any(type(job.get(key, 0)) is not int for key in
                    ("empty_since_ns", "empty_checks", "identity_since_ns", "identity_checks"))
@@ -307,10 +313,13 @@ def waiting_jobs():
 
 
 def public_job(job):
-    fields = ("job_id", "status", "mode", "reason", "message")
+    fields = ("job_id", "status", "mode", "reason", "message", "requested_model", "selected_model")
     if job["status"] == "completed":
         fields += ("answer",)
-    return {key: job[key] for key in fields if key in job}
+    result = {key: job[key] for key in fields if key in job}
+    if job.get("selected_model") in MODEL_PRESETS:
+        result["reasoning_preset"] = MODEL_PRESETS[job["selected_model"]]
+    return result
 
 
 def snapshot(job_id):
@@ -399,6 +408,8 @@ def job_action(job, action, **arguments):
     """Worker IPC may report progress, never replace a job's local identity or input."""
     if action == "submit":
         arguments["job_id"] = job["job_id"]
+        if job.get("requested_model"):
+            arguments["model"] = job["requested_model"]
     reply = desktop(action, **arguments)
     if action == "submit":
         # The worker returned. A crash before this point leaves the durable guard set.
@@ -407,6 +418,12 @@ def job_action(job, action, **arguments):
     if not isinstance(status, str) or status not in ACTION_STATES[action]:
         raise DesktopError(f"Unexpected worker response during {action}. Keep the original job ID.")
     result = {"status": status}
+    if (action == "submit" and job.get("requested_model")
+            and status in ("running", "completed", "needs_confirmation")
+            and reply.get("selected_model") != job["requested_model"]):
+        raise DesktopError("Gemini did not report the verified requested model. Keep tracking this job.")
+    if action == "submit" and reply.get("selected_model") in MODEL_PRESETS:
+        result["selected_model"] = reply["selected_model"]
     for key in ("message", "reason"):
         if isinstance(reply.get(key), str):
             result[key] = reply[key]
@@ -458,7 +475,43 @@ def refresh(job):
     return job
 
 
-def start(mode, prompt):
+def choose_model(model=None, reasoning_effort=None):
+    if model is not None and not isinstance(model, str):
+        raise DesktopError("model must be a Gemini model mode ID.")
+    if reasoning_effort is not None and not isinstance(reasoning_effort, str):
+        raise DesktopError("reasoning_effort must be a Gemini reasoning preset.")
+    selected = MODEL_ALIASES.get(model, model.lower()) if model else None
+    if selected and selected not in MODEL_PRESETS:
+        raise DesktopError("Unknown Gemini model mode. Use list_models to inspect current modes.")
+    if reasoning_effort:
+        from_effort = EFFORT_PRESETS.get(reasoning_effort.lower())
+        if not from_effort:
+            raise DesktopError("Unsupported Gemini reasoning preset. Available presets: auto, everyday, deep, complex.")
+        if selected and selected != from_effort:
+            raise DesktopError("Gemini uses one combined mode; the requested model and reasoning preset conflict.")
+        selected = from_effort
+    return selected
+
+
+def list_models():
+    try:
+        with desktop_lock(timeout=0):
+            result = desktop("list_models")
+    except DesktopBusy:
+        return {"status": "busy", "version": VERSION, "message": "Gemini is processing another bridge action; retry the catalog."}
+    result["version"] = VERSION
+    if result.get("status") == "ready":
+        entries = result.get("models", [])
+        result["models"] = [{**entry, "reasoning_preset": MODEL_PRESETS[entry["id"]],
+                             "access_status": "selected" if entry.get("selected") else "verify_on_selection"}
+                            for entry in entries if isinstance(entry, dict) and entry.get("id") in MODEL_PRESETS]
+        result["independent_reasoning_effort"] = False
+        result["reasoning_effort_aliases"] = {key: model for key, model in EFFORT_PRESETS.items()
+                                               if any(entry["id"] == model and entry.get("enabled") for entry in result["models"])}
+    return result
+
+
+def start(mode, prompt, model=None, reasoning_effort=None):
     if not isinstance(prompt, str) or not prompt.strip():
         raise DesktopError("Provide a nonempty prompt.")
     try:
@@ -467,19 +520,20 @@ def start(mode, prompt):
         raise DesktopError("The prompt contains malformed Unicode characters.") from None
     if mode not in ("chat", "task"):
         raise DesktopError("Choose chat or task mode.")
+    selected = choose_model(model, reasoning_effort)
     prompt = prompt.replace("\r\n", "\n").replace("\r", "\n")
     with queue_lock():
         waiting = waiting_jobs()
         active = active_job()
         for item in [active, *waiting]:
-            if item and item["mode"] == mode and item["prompt"] == prompt:
+            if item and item["mode"] == mode and item["prompt"] == prompt and item.get("requested_model") == selected:
                 job_id = item["job_id"]
                 break
         else:
             job_id = "gd-" + uuid.uuid4().hex
             stamp = max(time.time_ns(), waiting[-1]["queued_ns"] + 1 if waiting else 0)
             save_job({"job_id": job_id, "mode": mode, "prompt": prompt,
-                      "status": "queued", "queued_ns": stamp})
+                      "status": "queued", "queued_ns": stamp, "requested_model": selected})
     return get_job(job_id)
 
 
@@ -651,11 +705,11 @@ def shutdown(force=False):
         return {"status": "shutdown_pending", "message": "Gemini remained running after its close request. Use shutdown --force only if you want to terminate the idle isolated instance."}
 
 
-def chat(prompt, timeout_seconds=45, *, interrupt=None):
+def chat(prompt, timeout_seconds=45, *, interrupt=None, model=None, reasoning_effort=None):
     if type(timeout_seconds) is not int or not 0 <= timeout_seconds <= 240:
         raise DesktopError("timeout_seconds must be between 0 and 240.")
     deadline = time.monotonic() + timeout_seconds
-    job = start("chat", prompt)
+    job = start("chat", prompt, model, reasoning_effort)
     # A single isolated view has only one active chat. Duplicate calls can use
     # its ID immediately instead of filling every MCP thread with sleeping polls.
     if not timeout_seconds or not CHAT_WAITER.acquire(blocking=False):
@@ -676,18 +730,23 @@ def chat(prompt, timeout_seconds=45, *, interrupt=None):
 
 
 PROMPT = {"type": "string", "minLength": 1}
+MODEL = {"type": "string", "enum": list(MODEL_PRESETS), "description": "Gemini's combined model mode; discover live availability with list_models."}
+EFFORT = {"type": "string", "enum": list(EFFORT_PRESETS), "description": "Gemini mode alias, not an independent reasoning budget. auto/everyday/deep/complex correspond to auto/helium/neon/carbon."}
 TOOLS = [
     {"name": "status", "description": "Check Gemini on its dedicated invisible Windows desktop, including sign-in state, without accessing the user's main desktop.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
      "annotations": {"readOnlyHint": True}},
+    {"name": "list_models", "description": "Inspect the real model mode selector on the invisible Gemini desktop. Returns currently available modes and reasoning presets.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": {"readOnlyHint": True}},
     {"name": "authorize", "description": "Start the official Gemini Google sign-in in the default browser. This is the only operation permitted to open a login browser; invoke only when the user explicitly authorizes this one-time browser action.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "chat", "description": "Ask Gemini Desktop in chat mode. If queued or still running, poll get_job with the returned ID. Do not resubmit.",
      "inputSchema": {"type": "object", "properties": {"prompt": PROMPT,
+         "model": MODEL, "reasoning_effort": EFFORT,
          "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 240, "default": 45}},
          "required": ["prompt"], "additionalProperties": False}},
     {"name": "start_task", "description": "Submit a Gemini Desktop Task. Keep polling the returned job ID even when queued. Do not resubmit.",
-     "inputSchema": {"type": "object", "properties": {"prompt": PROMPT}, "required": ["prompt"], "additionalProperties": False}},
+     "inputSchema": {"type": "object", "properties": {"prompt": PROMPT, "model": MODEL, "reasoning_effort": EFFORT}, "required": ["prompt"], "additionalProperties": False}},
     {"name": "get_job", "description": "Poll the returned job ID every few seconds. Polling queued jobs advances the queue in order. An unrecoverable conversation is detached locally without approval.",
      "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": False}},
     {"name": "stop_job", "description": "Stop the matching Gemini Desktop job only when the user requests cancellation.",
@@ -702,12 +761,15 @@ TOOLS = [
 def call_tool(name, arguments, interrupt=None):
     if name == "status":
         return status()
+    if name == "list_models":
+        return list_models()
     if name == "authorize":
         return authorize()
     if name == "chat":
-        return chat(arguments["prompt"], arguments.get("timeout_seconds", 45), interrupt=interrupt)
+        return chat(arguments["prompt"], arguments.get("timeout_seconds", 45), interrupt=interrupt,
+                    model=arguments.get("model"), reasoning_effort=arguments.get("reasoning_effort"))
     if name == "start_task":
-        return start("task", arguments["prompt"])
+        return start("task", arguments["prompt"], arguments.get("model"), arguments.get("reasoning_effort"))
     if name == "get_job":
         return get_job(arguments["job_id"])
     if name == "stop_job":
@@ -817,6 +879,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
+    commands.add_parser("models")
     commands.add_parser("authorize")
     shutdown_parser=commands.add_parser("shutdown")
     shutdown_parser.add_argument("--force", action="store_true", help="Terminate only the idle isolated Gemini process if normal close leaves it running.")
@@ -825,6 +888,8 @@ def main():
         prompt = sub.add_mutually_exclusive_group(required=True)
         prompt.add_argument("--prompt")
         prompt.add_argument("--prompt-file", type=Path)
+        sub.add_argument("--model", choices=MODEL_PRESETS)
+        sub.add_argument("--reasoning-effort", choices=EFFORT_PRESETS)
         if name == "chat":
             sub.add_argument("--timeout", type=int, default=45)
     commands.add_parser("get").add_argument("job_id")
@@ -835,6 +900,8 @@ def main():
     try:
         if args.command == "status":
             result = status()
+        elif args.command == "models":
+            result = list_models()
         elif args.command == "authorize":
             result = authorize()
         elif args.command == "shutdown":
@@ -849,7 +916,8 @@ def main():
             result = confirm_task_onboarding(args.job_id)
         else:
             prompt = args.prompt if args.prompt is not None else args.prompt_file.read_text(encoding="utf-8-sig")
-            result = chat(prompt, args.timeout) if args.command == "chat" else start("task", prompt)
+            result = (chat(prompt, args.timeout, model=args.model, reasoning_effort=args.reasoning_effort)
+                      if args.command == "chat" else start("task", prompt, args.model, args.reasoning_effort))
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = {"status": "error", "message": str(error)}
     print(json.dumps(result, ensure_ascii=False))

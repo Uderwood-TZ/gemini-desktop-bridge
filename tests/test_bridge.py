@@ -77,6 +77,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(api.call_args_list[1].args[0], "poll")
         self.assertNotIn("prompt", self.bridge.read_job(submitted["job_id"]))
 
+    def test_model_presets_and_model_specific_queue(self):
+        self.assertEqual(self.bridge.choose_model("neon", "high"), "neon")
+        self.assertEqual(self.bridge.choose_model(None, "complex"), "carbon")
+        with self.assertRaises(self.bridge.DesktopError):
+            self.bridge.choose_model("helium", "deep")
+        with patch.object(self.bridge, "desktop", side_effect=[
+                {"status": "running", "selected_model": "helium"},
+                {"status": "running", "conversation": "old-view"},
+        ]) as api:
+            first = self.bridge.start("chat", "same question", model="helium")
+            second = self.bridge.start("chat", "same question", model="neon")
+            self.assertNotEqual(first["job_id"], second["job_id"])
+            self.assertEqual(first["selected_model"], "helium")
+            self.assertEqual(first["reasoning_preset"], "everyday")
+            self.assertEqual(second["requested_model"], "neon")
+            self.assertEqual(api.call_args_list[0].kwargs["model"], "helium")
+
     def test_task_onboarding_is_explicit(self):
         with patch.object(self.bridge, "desktop", side_effect=[{"status": "needs_confirmation"}, {"status": "running"}]) as api:
             submitted = self.bridge.start("task", "sample task")
