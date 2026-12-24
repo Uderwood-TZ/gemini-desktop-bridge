@@ -2,6 +2,12 @@
 
 Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases) for downloads.
 
+### Documentation · 2026-12-25
+
+- Added a project banner, direct links to setup and tools, and a worked Codex prompt. The Chinese overview covers the default workflow.
+- Linked the public marketplace ID to an optional Codex preapproval example. Clarified how to track Tasks and kept Google sign-in and first-use consent separate from local tool approval.
+- Added an opt-in TOML example for the MCP server bundled with this GitHub marketplace. Users can enable it per plugin and restore inherited behavior by removing the setting.
+
 <a name="fixes"></a>
 
 ### 按问题查版本 · Fixes by release

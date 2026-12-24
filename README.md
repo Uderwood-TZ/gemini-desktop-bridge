@@ -1,28 +1,24 @@
 <div align="center">
 
-<img src="assets/hero.svg" alt="Gemini Desktop Bridge — Windows isolation and local MCP for Codex" width="100%" />
+<img src="assets/hero.svg" alt="Gemini Desktop Bridge" width="100%" />
 
-<h1>Gemini Desktop Bridge</h1>
+[![Release v1.4.4](https://img.shields.io/badge/release-v1.4.4-6056cd?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases/tag/v1.4.4) [![Windows](https://img.shields.io/badge/Windows-local-1672AE?style=flat-square)](#quick-start) [![MCP](https://img.shields.io/badge/MCP-stdio-46556C?style=flat-square)](https://modelcontextprotocol.io/) [![MIT license](https://img.shields.io/badge/license-MIT-4C596A?style=flat-square)](LICENSE)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-5B80E6?style=flat-square)](LICENSE)
-![Windows](https://img.shields.io/badge/Windows-Desktop%20Isolation-0078D4?style=flat-square)
-![MCP](https://img.shields.io/badge/MCP-Local%20stdio-7545E8?style=flat-square)
-[![Release](https://img.shields.io/badge/release-v1.4.4-3AC78E?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases)
-[![GitHub stars](https://img.shields.io/github/stars/Uderwood-TZ/gemini-desktop-bridge?style=flat-square)](https://github.com/Uderwood-TZ/gemini-desktop-bridge/stargazers)
-
-**Delegate conversations and Gemini Tasks from Codex to the official Gemini Windows application, running on a dedicated, invisible Win32 desktop.**
-
-[Quick Start](#quick-start) · [Features](#what-it-can-do) · [Usage](#use-it-in-codex) · [Tools](#mcp-tools) · [Validation](#validation) · [Fixes by release](CHANGELOG.md#fixes) · [Download ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.4.4.zip) · [中文](#中文简介)
+[Quick start](#quick-start) &nbsp;·&nbsp; [Tools](#mcp-tools) &nbsp;·&nbsp; [Preapproval](#optional-tool-preapproval) &nbsp;·&nbsp; [Validation](#validation) &nbsp;·&nbsp; [Changelog](CHANGELOG.md) &nbsp;·&nbsp; [中文](#中文简介)
 
 </div>
 
----
+Use **`@Gemini Desktop Bridge`** to ask a question or start a Gemini Task in the official Windows app. A separate desktop hosts Gemini while you keep working in Codex.
+
+> `@Gemini Desktop Bridge` Use Task mode to compare two experiments that measure the same quantity. Return the methods, uncertainties and sources.
+
+Use `chat` for a direct answer. For longer work, keep the ID from `start_task` and check it with `get_job`.
 
 <a name="quick-start"></a>
 
 ## ⚡ Quick start
 
-If Python 3.10+, PowerShell 7, Gemini for Windows, and Codex are already available, the marketplace install takes two commands:
+If Python 3.10+, PowerShell 7, Gemini for Windows, and Codex are already available, install the plugin with these two commands.
 
 ```powershell
 codex plugin marketplace add Uderwood-TZ/gemini-desktop-bridge
@@ -30,6 +26,8 @@ codex plugin add gemini-desktop-bridge@gemini-desktop-bridge
 ```
 
 Then open a new Codex conversation and choose **`@Gemini Desktop Bridge`**. See [installation and account setup](#installation-and-account-setup) for the full prerequisites and first-time sign-in.
+
+[Download the release ZIP](https://github.com/Uderwood-TZ/gemini-desktop-bridge/archive/refs/tags/v1.4.4.zip) · [Examples](#use-it-in-codex) · [Fixes by release](CHANGELOG.md#fixes)
 
 ## ✨ Why Gemini Desktop Bridge?
 
@@ -100,19 +98,32 @@ Start a new Codex conversation and select **`@Gemini Desktop Bridge`**. The proj
 
 For the first Gemini Task, Google may display its Task onboarding disclosure. Review the disclosure about connected applications and possible third-party data sharing. After your explicit consent, the bridge can confirm that known onboarding dialog inside the isolated desktop. Additional task-specific permissions require your decision.
 
-### Use it in Codex
+## Optional tool preapproval
+
+To allow Codex to call **all tools in this plugin** without a separate confirmation for each call, add the following table to `~/.codex/config.toml`. If the table already exists, update its setting in place.
+
+```toml
+[plugins."gemini-desktop-bridge@gemini-desktop-bridge".mcp_servers."gemini-desktop-bridge"]
+default_tools_approval_mode = "approve"
+```
+
+Both `chat` and `start_task` use this desktop plugin. Google manages sign-in, and Gemini's initial Task disclosure still requires explicit consent.
+
+Open a new Codex conversation and call `status` to check the installation. To restore inherited approval behavior, remove the setting. Managed approval policies can still apply. [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
+
+## Use it in Codex
 
 **Ask a question**
 
-> @Gemini Desktop Bridge Give me an independent derivation of the following result and identify any hidden assumptions.
+> `@Gemini Desktop Bridge` Give me an independent derivation of the following result and identify any hidden assumptions.
 
 **Delegate a task**
 
-> @Gemini Desktop Bridge Use Task mode to investigate the following question. Return a summary with evidence when the task completes.
+> `@Gemini Desktop Bridge` Use Task mode to investigate the following question. Return a summary with evidence when the task completes.
 
 **Track a long request**
 
-> @Gemini Desktop Bridge Check the job you started earlier and return the result if it has completed.
+> `@Gemini Desktop Bridge` Check the job you started earlier and return the result if it has completed.
 
 New Codex conversations use the same local Gemini instance and app-managed login. They do not require fresh Google authorization merely because the Codex conversation changed. Google may independently expire or revoke a login session.
 
@@ -182,8 +193,6 @@ Set `GEMINI_DESKTOP_PYTHON` to an alternate Python executable if required. `GEMI
 
 All prompt submission and job polling use Windows accessibility controls. Account sign-in and permissions are managed by Gemini itself. The bridge handles no browser cookies, OAuth tokens, or Google passwords.
 
-<a name="validation"></a>
-
 ### Choose a model mode
 
 Gemini Desktop's model picker exposes combined presets rather than an independent reasoning budget. The bridge supports the actual Auto, Helium, Neon and Carbon picker entries when visible. Their availability depends on the installed app and the account.
@@ -196,6 +205,8 @@ Gemini Desktop's model picker exposes combined presets rather than an independen
 | `carbon` | `complex` / `max` |
 
 The aliases are bridge convenience names for Gemini's combined modes; they do not represent a numeric token budget. Query `list_models` first, then pass `model` or `reasoning_effort` to `chat` or `start_task`. The worker checks the requested mode immediately before sending and returns the confirmed selected model. A visible mode can still require a subscription when selected. The bridge reports that failure and dismisses only the upgrade prompt opened by its selection. It does not upgrade the account or substitute another model. Task-mode selections require the picker to be present in the Task view.
+
+<a name="validation"></a>
 
 ## ✅ Validation
 
@@ -231,6 +242,8 @@ These checks do not run Google requests or open desktop windows. Gemini desktop 
 
 ## 中文简介
 
+公开版的工具预授权配置见[可选设置](#optional-tool-preapproval)。使用这个仓库安装的插件时，桌面对话和 Task 共用这一项配置。Google 登录和 Gemini 首次使用 Task 的授权仍由你确认。
+
 Gemini Desktop Bridge 将 Windows 上已安装、已登录的 Gemini 桌面应用接入 Codex。它支持普通对话、任务提交与结果轮询，在独立 Win32 后台桌面运行。日常调用由 Codex 使用 MCP 自动完成，保持用户主桌面的输入窗口不变。首次 Google 登录可能需要一次官方授权；后续新建 Codex 对话共用同一 Gemini 登录状态。详见上方安装步骤与工具说明。
 
 **v1.4.4 支持实时模型模式查询和显式选择。** 可选择 Auto、Helium、Neon、Carbon 等当前客户端可见的模式，发送前会核验实际选中项。部分模式可能需要订阅，桥接会报告此问题。不同问题各有任务号，共用一个 Gemini 窗口按顺序处理。看到 `queued` 后继续用原任务号查询，轮询会推进队列。相同对话模式、相同模型选择和相同内容的在途请求共用任务号。排队超过 10 分钟仍未发出的请求会过期。已打开的旧对话可能仍使用旧进程，可在新对话中调用 `status` 查看版本。
@@ -240,3 +253,7 @@ Gemini Desktop Bridge 将 Windows 上已安装、已登录的 Gemini 桌面应�
 从首个公开版本到现在，每版解决的问题都列在[版本对照表](CHANGELOG.md#fixes)里。
 
 长问题会核对完整正文，切换会话后可从近期记录恢复。若仍无法核实，插件会自动解除本地跟踪，原请求仍可能在 Gemini 端运行。详见[逐版更新日志](CHANGELOG.md)和 [GitHub Releases](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases)。
+
+---
+
+[Back to quick start](#quick-start) &nbsp;·&nbsp; [Release notes](https://github.com/Uderwood-TZ/gemini-desktop-bridge/releases) &nbsp;·&nbsp; [Report an issue](https://github.com/Uderwood-TZ/gemini-desktop-bridge/issues/new)
