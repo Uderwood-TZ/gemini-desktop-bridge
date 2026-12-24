@@ -4,6 +4,7 @@ Each entry describes the behavior shipped in its Git tag. See [GitHub Releases](
 
 ### Documentation · 2026-12-25
 
+- Linked the shared Codex Bridges marketplace from both README languages. Added two paths for a second review with OpenCode or DeepSeek. Existing Gemini installations and the v1.4.4 runtime are unchanged.
 - Added a project banner, direct links to setup and tools, and a worked Codex prompt. The Chinese overview covers the default workflow.
 - Linked the public marketplace ID to an optional Codex preapproval example. Clarified how to track Tasks and kept Google sign-in and first-use consent separate from local tool approval.
 - Added an opt-in TOML example for the MCP server bundled with this GitHub marketplace. Users can enable it per plugin and restore inherited behavior by removing the setting.

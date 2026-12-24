@@ -14,6 +14,8 @@ Use **`@Gemini Desktop Bridge`** to ask a question or start a Gemini Task in the
 
 Use `chat` for a direct answer. For longer work, keep the ID from `start_task` and check it with `get_job`.
 
+**Also using Codex for code review?** Try [OpenCode](https://github.com/Uderwood-TZ/opencode-bridge) for a local project review or [DeepSeek](https://github.com/Uderwood-TZ/deepseek-web-bridge) for a second opinion in a separate browser. [Browse all 10 Windows plugins](https://uderwood-tz.github.io/codex-bridges/#marketplace) · [中文目录](https://uderwood-tz.github.io/codex-bridges/zh/#marketplace)
+
 <a name="quick-start"></a>
 
 ## ⚡ Quick start
@@ -241,6 +243,8 @@ These checks do not run Google requests or open desktop windows. Gemini desktop 
 [MIT](LICENSE). Contributions that improve accessibility compatibility, isolation verification, diagnostics, and installation are welcome.
 
 ## 中文简介
+
+想让 Codex 再找一个工具复核代码？可以用 [OpenCode](https://github.com/Uderwood-TZ/opencode-bridge) 检查本地项目，也可以只把需要讨论的片段交给 [DeepSeek 网页版](https://github.com/Uderwood-TZ/deepseek-web-bridge)。[在中文目录查看全部 10 个插件](https://uderwood-tz.github.io/codex-bridges/zh/#marketplace)。[看 26 秒安装演示](https://uderwood-tz.github.io/codex-bridges/zh/demo/)。已经装好 Gemini 的用户可以直接沿用。
 
 公开版的工具预授权配置见[可选设置](#optional-tool-preapproval)。使用这个仓库安装的插件时，桌面对话和 Task 共用这一项配置。Google 登录和 Gemini 首次使用 Task 的授权仍由你确认。
 
